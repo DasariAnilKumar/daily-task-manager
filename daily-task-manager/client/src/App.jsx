@@ -316,7 +316,21 @@ function PageTracker() {
 
 function HomeRoute() {
   const { token } = useAuth();
-  return token ? <ProtectedRoute><TaskBoard /></ProtectedRoute> : <Landing />;
+
+  if (token) {
+    return <ProtectedRoute><TaskBoard /></ProtectedRoute>;
+  }
+
+  // Helper to parse variant cookie
+  const getCookie = (name) => {
+    const value = `; ${document.cookie}`;
+    const parts = value.split(`; ${name}=`);
+    if (parts.length === 2) return parts.pop().split(';').shift();
+    return null;
+  };
+
+  const variant = getCookie('variant');
+  return variant === 'B' ? <LandingAlternate /> : <Landing />;
 }
 
 function App() {
