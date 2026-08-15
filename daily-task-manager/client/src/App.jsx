@@ -85,6 +85,7 @@ function Layout({ children }) {
     location.pathname === '/login' || 
     location.pathname === '/register' || 
     location.pathname === '/alternate' || 
+    location.pathname === '/landing2' || 
     (location.pathname === '/' && !token)
   ) {
     return children;
@@ -327,6 +328,7 @@ function App() {
             <Route path="/login" element={<Login />} />
             <Route path="/register" element={<Register />} />
             <Route path="/alternate" element={<LandingAlternate />} />
+            <Route path="/landing2" element={<LandingAlternate />} />
             <Route path="/" element={<HomeRoute />} />
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />

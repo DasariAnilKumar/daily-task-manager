@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckSquare, ArrowRight, Sparkles } from 'lucide-react';
+import { startFaviconAnimation } from '../utils/animatedFavicon';
 
 export default function Landing() {
   const words = ['tasks', 'goals', 'plans', 'focus'];
@@ -8,6 +9,9 @@ export default function Landing() {
   const [animationClass, setAnimationClass] = useState('word-slide-in');
 
   useEffect(() => {
+    // Start canvas-based animated favicon (holographic theme)
+    const stopAnimation = startFaviconAnimation('holographic');
+
     const interval = setInterval(() => {
       setAnimationClass('word-slide-out');
       setTimeout(() => {
@@ -15,7 +19,11 @@ export default function Landing() {
         setAnimationClass('word-slide-in');
       }, 400); // match animation duration
     }, 3000);
-    return () => clearInterval(interval);
+
+    return () => {
+      clearInterval(interval);
+      stopAnimation();
+    };
   }, []);
 
   return (
