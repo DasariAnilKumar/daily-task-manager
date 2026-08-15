@@ -7,6 +7,7 @@ import TaskDetail from './components/TaskDetail';
 import Login from './components/Login';
 import Register from './components/Register';
 import Landing from './components/Landing';
+import LandingAlternate from './components/LandingAlternate';
 import Dashboard from './components/Dashboard';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { apiFetch } from './utils/api';
@@ -83,6 +84,7 @@ function Layout({ children }) {
   if (
     location.pathname === '/login' || 
     location.pathname === '/register' || 
+    location.pathname === '/alternate' || 
     (location.pathname === '/' && !token)
   ) {
     return children;
@@ -324,6 +326,7 @@ function App() {
           <Routes>
             <Route path="/login" element={<Login />} />
             <Route path="/register" element={<Register />} />
+            <Route path="/alternate" element={<LandingAlternate />} />
             <Route path="/" element={<HomeRoute />} />
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />

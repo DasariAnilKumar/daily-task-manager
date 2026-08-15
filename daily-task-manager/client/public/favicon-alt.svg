@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="32" height="32" fill="none">
+  <style>
+    @keyframes slideM {
+      0% {
+        transform: translateX(-14px);
+        opacity: 0;
+      }
+      100% {
+        transform: translateX(0);
+        opacity: 1;
+      }
+    }
+    @keyframes slideC {
+      0% {
+        transform: translateX(-14px);
+        opacity: 0;
+      }
+      100% {
+        transform: translateX(0);
+        opacity: 1;
+      }
+    }
+    .char-m {
+      animation: slideM 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    .char-c {
+      opacity: 0;
+      animation: slideC 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0.25s forwards;
+    }
+  </style>
+
+  <!-- Rounded container with sky blue/ocean border -->
+  <rect x="2" y="2" width="20" height="20" rx="5" fill="#061219" stroke="url(#sky-border-grad)" stroke-width="1.5" />
+  
+  <!-- Text initials MC representing MissionChecked with left-to-right slide animation -->
+  <g font-family="system-ui, -apple-system, sans-serif" font-weight="900" font-size="11" letter-spacing="-0.5px">
+    <text x="5" y="15.5" fill="url(#sky-grad)" class="char-m">M</text>
+    <text x="13" y="15.5" fill="url(#sky-grad)" class="char-c">C</text>
+  </g>
+  
+  <defs>
+    <!-- Sky Blue Border Gradient -->
+    <linearGradient id="sky-border-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+    
+    <!-- Sky Blue / Cyan Text Gradient -->
+    <linearGradient id="sky-grad" x1="5" y1="6" x2="19" y2="17" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="50%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+  </defs>
+</svg>
