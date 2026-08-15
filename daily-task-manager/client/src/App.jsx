@@ -85,7 +85,8 @@ function Layout({ children }) {
   const isDashboardPage = token && (
     location.pathname === '/dashboard' || 
     location.pathname === '/settings' || 
-    location.pathname.startsWith('/task/')
+    location.pathname.startsWith('/task/') ||
+    location.pathname === '/'
   );
 
   if (!isDashboardPage) {
