@@ -8,6 +8,7 @@ import Login from './components/Login';
 import Register from './components/Register';
 import Landing from './components/Landing';
 import LandingAlternate from './components/LandingAlternate';
+import NotFound from './components/NotFound';
 import Dashboard from './components/Dashboard';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { apiFetch } from './utils/api';
@@ -80,14 +81,14 @@ function Layout({ children }) {
     navigate('/settings?enable=1');
   };
 
-  // Do not show the navigation wrapper on login/register pages or when showing the landing page
-  if (
-    location.pathname === '/login' || 
-    location.pathname === '/register' || 
-    location.pathname === '/alternate' || 
-    location.pathname === '/landing2' || 
-    (location.pathname === '/' && !token)
-  ) {
+  // Only show the dashboard sidebar on actual logged-in dashboard pages
+  const isDashboardPage = token && (
+    location.pathname === '/dashboard' || 
+    location.pathname === '/settings' || 
+    location.pathname.startsWith('/task/')
+  );
+
+  if (!isDashboardPage) {
     return children;
   }
 
@@ -333,6 +334,7 @@ function App() {
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/task/:id" element={<ProtectedRoute><TaskDetail /></ProtectedRoute>} />
+            <Route path="*" element={<NotFound />} />
           </Routes>
         </Layout>
       </AuthProvider>
