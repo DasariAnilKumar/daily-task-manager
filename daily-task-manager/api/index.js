@@ -588,6 +588,124 @@ app.delete('/api/subtasks/:subtaskId', authenticateToken, async (req, res) => {
   }
 });
 
+// --- Tracker API ---
+
+// Get all tracker items for the logged-in user
+app.get('/api/tracker', authenticateToken, async (req, res) => {
+  try {
+    const user_id = req.user.id;
+    const { rows } = await query(
+      'SELECT * FROM tracker_items WHERE user_id = $1 ORDER BY updated_at DESC',
+      [user_id]
+    );
+    res.json({ items: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Create a new tracker item
+app.post('/api/tracker', authenticateToken, async (req, res) => {
+  try {
+    const { title, type, status, priority, description, links } = req.body;
+    const user_id = req.user.id;
+
+    if (!title || !title.trim()) {
+      return res.status(400).json({ error: 'Title is required' });
+    }
+
+    const validTypes = ['Feature', 'Bug', 'Task', 'Improvement'];
+    const validStatuses = ['To Do', 'In Progress', 'Done', 'Blocked'];
+    const validPriorities = ['High', 'Medium', 'Low'];
+
+    const itemType = validTypes.includes(type) ? type : 'Task';
+    const itemStatus = validStatuses.includes(status) ? status : 'To Do';
+    const itemPriority = validPriorities.includes(priority) ? priority : 'Medium';
+    const itemDesc = description ? description.trim() : null;
+    const itemLinks = links ? (typeof links === 'string' ? links : JSON.stringify(links)) : null;
+
+    const id = Date.now().toString() + Math.random().toString(36).substring(2, 7);
+    const now = new Date().toISOString();
+
+    await query(
+      'INSERT INTO tracker_items (id, user_id, title, type, status, priority, description, links, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
+      [id, user_id, title.trim(), itemType, itemStatus, itemPriority, itemDesc, itemLinks, now, now]
+    );
+
+    res.json({
+      success: true,
+      item: { id, user_id, title: title.trim(), type: itemType, status: itemStatus, priority: itemPriority, description: itemDesc, links: itemLinks, created_at: now, updated_at: now }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Update a tracker item
+app.put('/api/tracker/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { title, type, status, priority, description, links } = req.body;
+    const user_id = req.user.id;
+
+    const { rows } = await query('SELECT * FROM tracker_items WHERE id = $1 AND user_id = $2', [id, user_id]);
+    if (rows.length === 0) return res.status(404).json({ error: 'Tracker item not found' });
+
+    const existing = rows[0];
+    const updatedTitle = title !== undefined ? title.trim() : existing.title;
+    const updatedType = type !== undefined ? type : existing.type;
+    const updatedStatus = status !== undefined ? status : existing.status;
+    const updatedPriority = priority !== undefined ? priority : existing.priority;
+    const updatedDesc = description !== undefined ? description : existing.description;
+    let updatedLinks = existing.links;
+    if (links !== undefined) {
+      updatedLinks = typeof links === 'string' ? links : JSON.stringify(links);
+    }
+
+    const now = new Date().toISOString();
+
+    await query(`
+      UPDATE tracker_items
+      SET title = $1,
+          type = $2,
+          status = $3,
+          priority = $4,
+          description = $5,
+          links = $6,
+          updated_at = $7
+      WHERE id = $8 AND user_id = $9
+    `, [updatedTitle, updatedType, updatedStatus, updatedPriority, updatedDesc, updatedLinks, now, id, user_id]);
+
+    res.json({
+      success: true,
+      item: {
+        ...existing,
+        title: updatedTitle,
+        type: updatedType,
+        status: updatedStatus,
+        priority: updatedPriority,
+        description: updatedDesc,
+        links: updatedLinks,
+        updated_at: now
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Delete a tracker item
+app.delete('/api/tracker/:id', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const user_id = req.user.id;
+    await query('DELETE FROM tracker_items WHERE id = $1 AND user_id = $2', [id, user_id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Simple in-memory store for rate limiting AI requests to protect Groq free tier API limits
 const aiRateLimits = new Map(); // key: userId, value: { count, resetTime, lastRequestTime }
 

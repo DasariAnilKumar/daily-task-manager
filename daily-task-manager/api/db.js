@@ -90,6 +90,30 @@ if (process.env.DATABASE_URL) {
           FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE
         );
       `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS tracker_items (
+          id VARCHAR(255) PRIMARY KEY,
+          user_id VARCHAR(255) NOT NULL,
+          title TEXT NOT NULL,
+          type VARCHAR(50) NOT NULL DEFAULT 'Task',
+          status VARCHAR(50) NOT NULL DEFAULT 'To Do',
+          priority VARCHAR(50) NOT NULL DEFAULT 'Medium',
+          description TEXT,
+          links TEXT,
+          created_at VARCHAR(255) NOT NULL,
+          updated_at VARCHAR(255) NOT NULL
+        );
+      `);
+      try {
+        await pool.query(`ALTER TABLE tracker_items ADD COLUMN IF NOT EXISTS description TEXT;`);
+      } catch (alterErr) {
+        console.log('Postgres migration note: description column might already exist.');
+      }
+      try {
+        await pool.query(`ALTER TABLE tracker_items ADD COLUMN IF NOT EXISTS links TEXT;`);
+      } catch (alterErr) {
+        console.log('Postgres migration note: links column might already exist.');
+      }
       console.log('PostgreSQL database connected and initialized successfully!');
     } catch (err) {
       console.error('Error initializing PostgreSQL tables:', err);
@@ -174,6 +198,26 @@ if (process.env.DATABASE_URL) {
       FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tracker_items (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'Task',
+      status TEXT NOT NULL DEFAULT 'To Do',
+      priority TEXT NOT NULL DEFAULT 'Medium',
+      description TEXT,
+      links TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  try {
+    db.exec(`ALTER TABLE tracker_items ADD COLUMN description TEXT;`);
+  } catch (alterErr) {}
+  try {
+    db.exec(`ALTER TABLE tracker_items ADD COLUMN links TEXT;`);
+  } catch (alterErr) {}
   console.log('SQLite database initialized successfully!');
 
   // Helper to convert $1, $2 to ?

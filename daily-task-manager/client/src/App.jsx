@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Link, useLocation, Navigate, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Settings as SettingsIcon, CheckSquare, LogOut, Shield, Bell } from 'lucide-react';
+import { LayoutDashboard, Settings as SettingsIcon, CheckSquare, LogOut, Shield, Bell, ListChecks } from 'lucide-react';
 import TaskBoard from './components/TaskBoard';
 import Settings from './components/Settings';
 import TaskDetail from './components/TaskDetail';
@@ -10,6 +10,7 @@ import Landing from './components/Landing';
 import LandingAlternate from './components/LandingAlternate';
 import NotFound from './components/NotFound';
 import Dashboard from './components/Dashboard';
+import Tracker from './components/Tracker';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { apiFetch } from './utils/api';
 import { Analytics } from '@vercel/analytics/react';
@@ -46,6 +47,8 @@ function Layout({ children }) {
   let activeTab = 'board';
   if (location.pathname.includes('/settings')) {
     activeTab = 'settings';
+  } else if (location.pathname.includes('/tracker')) {
+    activeTab = 'tracker';
   } else if (location.pathname.includes('/dashboard')) {
     activeTab = 'dashboard';
   }
@@ -85,6 +88,7 @@ function Layout({ children }) {
   const isDashboardPage = token && (
     location.pathname === '/dashboard' || 
     location.pathname === '/settings' || 
+    location.pathname === '/tracker' ||
     location.pathname.startsWith('/task/') ||
     location.pathname === '/'
   );
@@ -110,6 +114,14 @@ function Layout({ children }) {
             <LayoutDashboard size={20} />
             Board View
           </Link>
+
+          <Link 
+            to="/tracker"
+            className={`nav-item ${activeTab === 'tracker' ? 'active' : ''}`}
+          >
+            <ListChecks size={20} />
+            Tracker
+          </Link>
           
           <Link 
             to="/settings"
@@ -118,16 +130,6 @@ function Layout({ children }) {
             <SettingsIcon size={20} />
             Settings
           </Link>
-
-          {user?.email?.toLowerCase() === 'anilkumard707@gmail.com' && (
-            <Link 
-              to="/dashboard"
-              className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`}
-            >
-              <Shield size={20} />
-              Admin Dashboard
-            </Link>
-          )}
         </nav>
 
         {/* User profile footer in Sidebar */}
@@ -347,6 +349,7 @@ function App() {
             <Route path="/landing2" element={<LandingAlternate />} />
             <Route path="/" element={<HomeRoute />} />
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
+            <Route path="/tracker" element={<ProtectedRoute><Tracker /></ProtectedRoute>} />
             <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
             <Route path="/task/:id" element={<ProtectedRoute><TaskDetail /></ProtectedRoute>} />
             <Route path="*" element={<NotFound />} />

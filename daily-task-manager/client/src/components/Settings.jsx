@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/api';
-import { Bell } from 'lucide-react';
+import { Bell, Shield, ArrowRight } from 'lucide-react';
 
 export default function Settings() {
   const { user, setUser, logout } = useAuth();
@@ -550,6 +551,61 @@ export default function Settings() {
                 Enable Notifications
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Dashboard — only visible to admin */}
+      {user?.email?.toLowerCase() === 'anilkumard707@gmail.com' && (
+        <div style={{
+          marginTop: '32px',
+          padding: '24px',
+          backgroundColor: 'var(--bg-panel)',
+          border: '1px solid var(--border-color)',
+          borderRadius: '12px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+            <div style={{
+              width: '44px',
+              height: '44px',
+              borderRadius: '10px',
+              backgroundColor: 'rgba(99, 102, 241, 0.1)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: 'var(--primary-color)',
+              flexShrink: 0
+            }}>
+              <Shield size={22} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <h4 style={{ fontSize: '15px', fontWeight: 600, marginBottom: '4px' }}>Admin Dashboard</h4>
+              <p style={{ fontSize: '13px', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                View analytics, manage users, and system settings
+              </p>
+            </div>
+            <Link
+              to="/dashboard"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                padding: '8px 16px',
+                backgroundColor: 'var(--primary-color)',
+                color: '#fff',
+                borderRadius: '8px',
+                textDecoration: 'none',
+                fontSize: '13px',
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+                transition: 'background-color 0.2s'
+              }}
+              onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'var(--primary-hover)'}
+              onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'var(--primary-color)'}
+            >
+              Open Dashboard
+              <ArrowRight size={14} />
+            </Link>
           </div>
         </div>
       )}
