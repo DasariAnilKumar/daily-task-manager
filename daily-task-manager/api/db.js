@@ -2,7 +2,7 @@ require('dotenv').config({ path: require('path').resolve(__dirname, '../.env') }
 const path = require('path');
 
 let queryFn;
-let poolObj;
+let ready = Promise.resolve();
 
 if (process.env.DATABASE_URL) {
   console.log('DATABASE_URL is set. Using PostgreSQL...');
@@ -16,7 +16,6 @@ if (process.env.DATABASE_URL) {
   });
 
   queryFn = (text, params) => pool.query(text, params);
-  poolObj = pool;
 
   // Initialize tables (pg)
   const initDB = async () => {
@@ -53,6 +52,7 @@ if (process.env.DATABASE_URL) {
       `);
       try {
         await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS email_time VARCHAR(255) NOT NULL DEFAULT '09:00';`);
+        await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(255) NOT NULL DEFAULT 'Asia/Kolkata';`);
       } catch (alterErr) {
         console.log('Postgres migration note: email_time column might already exist.');
       }
@@ -116,16 +116,19 @@ if (process.env.DATABASE_URL) {
       }
       console.log('PostgreSQL database connected and initialized successfully!');
     } catch (err) {
-      console.error('Error initializing PostgreSQL tables:', err);
+      throw new Error('Could not initialize PostgreSQL schema', { cause: err });
     }
   };
-  initDB();
+  ready = initDB();
+  ready.catch(err => console.error(err));
 
 } else {
+  if (process.env.NODE_ENV === 'production') throw new Error('DATABASE_URL is required in production.');
   console.warn('DATABASE_URL is not set. Falling back to local SQLite database (database.sqlite)...');
   const Database = require('better-sqlite3');
-  const dbPath = path.resolve(__dirname, 'database.sqlite');
+  const dbPath = process.env.SQLITE_PATH || path.resolve(__dirname, 'database.sqlite');
   const db = new Database(dbPath);
+  db.pragma("foreign_keys = ON");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -224,28 +227,42 @@ if (process.env.DATABASE_URL) {
   const convertSql = (sql) => sql.replace(/\$\d+/g, '?');
 
   queryFn = async (text, params = []) => {
+    return sqliteQuery(text, params);
+  };
+
+  function sqliteQuery(text, params) {
     const converted = convertSql(text);
     const stmt = db.prepare(converted);
-    if (text.trim().toUpperCase().startsWith('SELECT')) {
-      const rows = stmt.all(params);
+    const values = params.map(value => value === undefined ? null : typeof value === 'boolean' ? Number(value) : value);
+    if (stmt.reader) {
+      const rows = stmt.all(values);
       return { rows };
     } else {
-      const info = stmt.run(params);
+      const info = stmt.run(values);
       return { rows: [], info };
     }
-  };
+  }
 
-  poolObj = {
-    connect: async () => {
-      return {
-        query: async (text, params = []) => queryFn(text, params),
-        release: () => {}
-      };
-    }
-  };
+
 }
 
+const operationalSchema = ready.then(async () => {
+  await queryFn('CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at BIGINT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0)');
+  await queryFn('CREATE TABLE IF NOT EXISTS rate_limits (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at BIGINT NOT NULL)');
+  await queryFn('CREATE TABLE IF NOT EXISTS email_deliveries (user_id TEXT NOT NULL, local_date TEXT NOT NULL, lease_until BIGINT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, local_date))');
+  await queryFn('CREATE TABLE IF NOT EXISTS verified_emails (user_id TEXT PRIMARY KEY)');
+  await queryFn('CREATE TABLE IF NOT EXISTS email_challenges (user_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires_at BIGINT NOT NULL)');
+  await queryFn('CREATE TABLE IF NOT EXISTS google_identities (user_id TEXT PRIMARY KEY, subject TEXT UNIQUE NOT NULL)');
+  await queryFn('CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions (expires_at)');
+  await queryFn('CREATE INDEX IF NOT EXISTS rate_limits_expires_idx ON rate_limits (expires_at)');
+  await queryFn('CREATE INDEX IF NOT EXISTS tasks_owner_date_idx ON tasks (user_id, date, sort_order)');
+  await queryFn('CREATE INDEX IF NOT EXISTS tracker_owner_updated_idx ON tracker_items (user_id, updated_at)');
+  await queryFn('CREATE INDEX IF NOT EXISTS subtasks_task_idx ON subtasks (task_id)');
+  await queryFn('CREATE INDEX IF NOT EXISTS visit_logs_timestamp_idx ON visit_logs (timestamp)');
+});
+operationalSchema.catch(err => console.error('Database initialization failed:', err));
+
 module.exports = {
-  pool: poolObj,
+  ready: () => operationalSchema,
   query: queryFn,
 };

@@ -1,124 +1,65 @@
-import React, { createContext, useState, useEffect, useContext } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { AuthContext } from './auth';
 import { apiFetch } from '../utils/api';
-
-const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [token, setToken] = useState(() => localStorage.getItem('token'));
   const [loading, setLoading] = useState(true);
+  const [sessionError, setSessionError] = useState('');
 
   useEffect(() => {
-    if (token) {
-      localStorage.setItem('token', token);
-      fetchCurrentUser();
-    } else {
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
+    const controller = new AbortController();
+    const expire = () => setUser(null);
+    window.addEventListener('session-expired', expire);
+    const previousToken = localStorage.getItem('token');
+    apiFetch('/api/auth/me', { signal: controller.signal, headers: previousToken ? { Authorization: 'Bearer ' + previousToken } : {} })
+      .then(response => response.json())
+      .then(profile => {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        setUser(profile);
+      })
+      .catch(error => {
+        if (error.status === 401) {
+          localStorage.removeItem('token');
+          localStorage.removeItem('user');
+        }
+        if (!controller.signal.aborted && error.status !== 401) setSessionError('Could not check your session. Reload to try again.');
+      })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => {
+      controller.abort();
+      window.removeEventListener('session-expired', expire);
+    };
+  }, []);
+
+  const authenticate = useCallback(async (path, body) => {
+    try {
+      const response = await apiFetch('/api/auth/' + path, { method: 'POST', body: JSON.stringify(body) });
+      const data = await response.json();
+      setUser(data.user);
+      setSessionError('');
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  }, []);
+  const loginWithGoogle = useCallback(idToken => authenticate('google', { idToken }), [authenticate]);
+
+  async function logout() {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
       setUser(null);
-      setLoading(false);
+      setSessionError('');
+    } catch (error) {
+      setSessionError('Could not sign out. ' + error.message);
     }
-  }, [token]);
-
-  const fetchCurrentUser = async () => {
-    try {
-      const res = await apiFetch('/api/auth/me');
-      if (res.ok) {
-        const data = await res.json();
-        setUser(data);
-        localStorage.setItem('user', JSON.stringify(data));
-      } else {
-        logout();
-      }
-    } catch (err) {
-      console.error('Failed to fetch user profile:', err);
-      logout();
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const login = async (email, password, captchaToken) => {
-    try {
-      const res = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, captchaToken }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setToken(data.token);
-        setUser(data.user);
-        localStorage.setItem('user', JSON.stringify(data.user));
-        return { success: true };
-      } else {
-        return { success: false, error: data.error || 'Login failed' };
-      }
-    } catch (err) {
-      return { success: false, error: 'Cannot connect to authentication server' };
-    }
-  };
-
-  const register = async (email, password, captchaToken) => {
-    try {
-      const res = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, captchaToken }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setToken(data.token);
-        setUser(data.user);
-        localStorage.setItem('user', JSON.stringify(data.user));
-        return { success: true };
-      } else {
-        return { success: false, error: data.error || 'Registration failed' };
-      }
-    } catch (err) {
-      return { success: false, error: 'Cannot connect to authentication server' };
-    }
-  };
-
-  const loginWithGoogle = async (idToken, isDemo = false) => {
-    try {
-      const res = await fetch('/api/auth/google', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken, isDemo }),
-      });
-      const data = await res.json();
-      if (res.ok) {
-        setToken(data.token);
-        setUser(data.user);
-        localStorage.setItem('user', JSON.stringify(data.user));
-        return { success: true };
-      } else {
-        return { success: false, error: data.error || 'Google login failed' };
-      }
-    } catch (err) {
-      return { success: false, error: 'Cannot connect to authentication server' };
-    }
-  };
-
-  const logout = () => {
-    setToken(null);
-    setUser(null);
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
-  };
-
-  return (
-    <AuthContext.Provider value={{ user, token, loading, login, register, loginWithGoogle, logout, setUser }}>
-      {children}
-    </AuthContext.Provider>
-  );
-}
-
-export function useAuth() {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
   }
-  return context;
+
+  return <AuthContext.Provider value={{ user, loading, sessionError, setUser, logout,
+    login: (email, password, captchaToken) => authenticate('login', { email, password, captchaToken }),
+    register: (email, password, captchaToken) => authenticate('register', { email, password, captchaToken }),
+    loginWithGoogle,
+    startDemo: () => authenticate('demo', {}),
+  }}>{children}</AuthContext.Provider>;
 }

@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/auth';
 import { apiFetch } from '../utils/api';
 import { 
   Users, CheckSquare, Bell, Search, ShieldAlert, Mail, 
@@ -34,13 +34,13 @@ export default function Dashboard() {
     if (!authLoading) {
       if (!user) {
         navigate('/login');
-      } else if (user.email.toLowerCase() !== 'anilkumard707@gmail.com') {
+      } else if (!user.is_admin) {
         navigate('/');
       }
     }
   }, [user, authLoading, navigate]);
 
-  const fetchDashboardData = async (isRefresh = false) => {
+  const fetchDashboardData = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
       setRefreshing(true);
     } else {
@@ -49,74 +49,37 @@ export default function Dashboard() {
     }
     setError('');
 
-    // Fetch users list
     try {
-      const response = await apiFetch('/api/admin/users');
-      if (response.ok) {
-        const data = await response.json();
-        setUsersList(data);
-      } else {
-        const errData = await response.json();
-        setError(errData.error || 'Failed to fetch users list');
-      }
-    } catch (err) {
-      setError(err.message || 'Could not connect to the server');
+      const [users, analytics] = await Promise.all([apiFetch('/api/admin/users'), apiFetch('/api/admin/analytics')]);
+      const [userData, metrics] = await Promise.all([users.json(), analytics.json()]);
+      setUsersList(userData);
+      setAnalyticsData(metrics);
+    } catch (error) {
+      setError(error.message);
     } finally {
       setLoading(false);
-    }
-
-    // Fetch analytics metrics
-    try {
-      const response = await apiFetch('/api/admin/analytics');
-      if (response.ok) {
-        const data = await response.json();
-        setAnalyticsData(data);
-      }
-    } catch (err) {
-      console.error('Failed to fetch visitor analytics:', err);
-    } finally {
       setAnalyticsLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (user && user.email.toLowerCase() === 'anilkumard707@gmail.com') {
-      fetchDashboardData();
-    }
-  }, [user]);
-
+    if (!user?.is_admin) return;
+    const timer = setTimeout(fetchDashboardData, 0);
+    return () => clearTimeout(timer);
+  }, [user?.is_admin, fetchDashboardData]);
   // Helper: Format Time string nicely
   const formatTime = (isoString) => {
     try {
       const date = new Date(isoString);
       return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' - ' + date.toLocaleDateString([], { month: 'short', day: 'numeric' });
-    } catch (e) {
+    } catch {
       return isoString;
     }
   };
 
-  // Helper: Parse Browser and OS from user agent
-  const parseUserAgent = (ua) => {
-    if (!ua) return 'Unknown Client';
-    let os = 'Unknown OS';
-    if (ua.includes('Windows')) os = 'Windows';
-    else if (ua.includes('Macintosh') || ua.includes('Mac OS')) os = 'macOS';
-    else if (ua.includes('Linux')) os = 'Linux';
-    else if (ua.includes('Android')) os = 'Android';
-    else if (ua.includes('iPhone') || ua.includes('iPad')) os = 'iOS';
-
-    let browser = 'Browser';
-    if (ua.includes('Firefox')) browser = 'Firefox';
-    else if (ua.includes('Chrome')) browser = 'Chrome';
-    else if (ua.includes('Safari') && !ua.includes('Chrome')) browser = 'Safari';
-    else if (ua.includes('Edge')) browser = 'Edge';
-
-    return `${browser} on ${os}`;
-  };
-
   // Prevent flash of page content for unauthorized/loading states
-  if (authLoading || !user || user.email.toLowerCase() !== 'anilkumard707@gmail.com') {
+  if (authLoading || !user || !user.is_admin) {
     return (
       <div style={{
         display: 'flex',
@@ -481,7 +444,7 @@ export default function Dashboard() {
                       </thead>
                       <tbody>
                         {filteredUsers.map((u) => {
-                          const isAdmin = u.email.toLowerCase() === 'anilkumard707@gmail.com';
+                          const isAdmin = u.id === user.id;
                           return (
                             <tr key={u.id}>
                               <td style={{ fontFamily: 'monospace', color: 'var(--text-muted)', fontSize: '13px' }}>
@@ -744,7 +707,7 @@ export default function Dashboard() {
                             <th>Time</th>
                             <th>Visitor</th>
                             <th>Page Visited</th>
-                            <th>Client / Device</th>
+
                           </tr>
                         </thead>
                         <tbody>
@@ -769,9 +732,7 @@ export default function Dashboard() {
                               <td style={{ fontFamily: 'monospace', fontSize: '13px' }}>
                                 {log.path}
                               </td>
-                              <td style={{ fontSize: '13px', color: 'var(--text-muted)' }}>
-                                {parseUserAgent(log.user_agent)}
-                              </td>
+
                             </tr>
                           ))}
                         </tbody>

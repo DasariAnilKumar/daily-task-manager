@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { Home, ArrowLeft } from 'lucide-react';
+import { Home } from 'lucide-react';
 import { useEffect } from 'react';
 import { startFaviconAnimation } from '../utils/animatedFavicon';
 

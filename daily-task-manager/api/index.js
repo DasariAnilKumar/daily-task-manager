@@ -1,16 +1,88 @@
 const express = require('express');
-const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const { query, pool } = require('./db');
+const { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } = require('node:crypto');
+const { OAuth2Client } = require('google-auth-library');
+const { query, ready } = require('./db');
+const { configuredMailer } = require('./mailer');
 
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ limit: '10mb', extended: true }));
+app.disable('x-powered-by');
+if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
+app.use(express.json({ limit: '4mb' }));
+app.use('/api', async (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.get('sec-fetch-site') === 'cross-site' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return res.status(403).json({ error: 'Cross-site request denied' });
+  }
+  await ready();
+  next();
+});
 
-const JWT_SECRET = process.env.JWT_SECRET || 'taskflow_super_secret_key';
+const cookieName = 'taskflow_session';
+const sessionDuration = 7 * 24 * 60 * 60 * 1000;
+const cookieOptions = { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/' };
+const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+const googleAuth = new OAuth2Client();
+const hash = value => createHash('sha256').update(value).digest('hex');
 
+function getSessionToken(req) {
+  return req.headers.cookie?.match(/(?:^|;\s*)taskflow_session=([a-f0-9]{64})(?=;|$)/)?.[1];
+}
+
+async function getLegacySession(req) {
+  const token = req.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+  const secret = process.env.JWT_SECRET;
+  if (!token || !secret) return null;
+  let payload;
+  try {
+    payload = jwt.verify(token, secret, { algorithms: ['HS256'] });
+  } catch {
+    return null;
+  }
+  if (typeof payload.id !== 'string' || typeof payload.email !== 'string') return null;
+  const { rows } = await query('SELECT id, email FROM users WHERE id = $1 AND email = $2', [payload.id, payload.email]);
+  return rows[0] ? { ...rows[0], is_admin: false, legacy: true } : null;
+}
+
+async function getSession(req) {
+  const token = getSessionToken(req);
+  if (!token) return getLegacySession(req);
+  const { rows } = await query('SELECT u.id, u.email, s.is_admin FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > $2', [hash(token), Date.now()]);
+  const user = rows[0];
+  if (!user) return getLegacySession(req);
+  return { ...user, is_admin: Boolean(user.is_admin) && user.email.toLowerCase() === adminEmail };
+}
+
+async function createSession(req, res, user, isAdmin = false) {
+  const previousToken = getSessionToken(req);
+  if (previousToken) await query('DELETE FROM sessions WHERE token_hash = $1', [hash(previousToken)]);
+  const token = randomBytes(32).toString('hex');
+  await query('INSERT INTO sessions (token_hash, user_id, expires_at, is_admin) VALUES ($1, $2, $3, $4)', [hash(token), user.id, Date.now() + sessionDuration, Number(isAdmin)]);
+  res.cookie(cookieName, token, { ...cookieOptions, maxAge: sessionDuration });
+}
+
+async function signIn(req, res, user, isAdmin = false) {
+  await createSession(req, res, user, isAdmin);
+  const { rows } = await query('SELECT user_id FROM verified_emails WHERE user_id = $1', [user.id]);
+  res.json({ success: true, user: { id: user.id, email: user.email, email_enabled: Boolean(user.email_enabled), email_verified: Boolean(rows.length),
+    email_time: user.email_time || '09:00', timezone: user.timezone || 'Asia/Kolkata', is_admin: isAdmin } });
+}
+
+function limitRequests(scope, ceiling, windowMs, identify = req => req.ip) {
+  return async (req, res, next) => {
+    const now = Date.now();
+    const expiresAt = (Math.floor(now / windowMs) + 1) * windowMs;
+    const key = hash(scope + ':' + identify(req) + ':' + expiresAt);
+    const { rows } = await query('INSERT INTO rate_limits (bucket, count, expires_at) VALUES ($1, 1, $2) ON CONFLICT (bucket) DO UPDATE SET count = rate_limits.count + 1 RETURNING count', [key, expiresAt]);
+    if (rows[0].count > ceiling) {
+      res.set('Retry-After', String(Math.ceil((expiresAt - now) / 1000)));
+      return res.status(429).json({ error: 'Too many requests. Please try again shortly.' });
+    }
+    next();
+  };
+}
+const authRateLimit = limitRequests('auth', 30, 60_000);
 // Helper to verify reCAPTCHA token using Google's API
 const verifyRecaptcha = async (token) => {
   if (!token) return false;
@@ -20,10 +92,9 @@ const verifyRecaptcha = async (token) => {
     return false;
   }
   try {
-    const response = await fetch(
-      `https://www.google.com/recaptcha/api/siteverify?secret=${secretKey}&response=${token}`,
-      { method: 'POST' }
-    );
+    const response = await fetch('https://www.google.com/recaptcha/api/siteverify', {
+      method: 'POST', body: new URLSearchParams({ secret: secretKey, response: token }), signal: AbortSignal.timeout(8000)
+    });
     const data = await response.json();
     return !!data.success;
   } catch (err) {
@@ -33,26 +104,16 @@ const verifyRecaptcha = async (token) => {
 };
 
 // --- Auth Middleware ---
-const authenticateToken = (req, res, next) => {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
-
-  if (!token) return res.status(401).json({ error: 'Access token required' });
-
-  jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) return res.status(403).json({ error: 'Invalid or expired token' });
-    req.user = user;
-    next();
-  });
-};
-
-const requireAdmin = (req, res, next) => {
-  if (!req.user || !req.user.email || req.user.email.toLowerCase() !== 'anilkumard707@gmail.com') {
-    return res.status(403).json({ error: 'Access denied: Admin only' });
-  }
+const authenticateToken = async (req, res, next) => {
+  req.user = await getSession(req);
+  if (!req.user) return res.status(401).json({ error: 'Please log in to continue.' });
   next();
 };
 
+const requireAdmin = (req, res, next) => {
+  if (!req.user?.is_admin) return res.status(403).json({ error: 'Access denied: Admin only' });
+  next();
+};
 // --- Admin Endpoints ---
 
 // Get all users with task count
@@ -67,43 +128,20 @@ app.get('/api/admin/users', authenticateToken, requireAdmin, async (req, res) =>
     `);
     res.json(rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    nextError(res, err);
   }
 });
 
 // Post visitor access log (Public endpoint, optional authorization token)
-app.post('/api/analytics/log', async (req, res) => {
-  try {
-    const { path } = req.body;
-    const userAgent = req.headers['user-agent'] || 'Unknown';
-    let userId = null;
-
-    // Try decoding auth token if present
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-    if (token) {
-      try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        userId = decoded.id;
-      } catch (err) {
-        // Silent token validation failure - treat as anonymous
-      }
-    }
-
-    const logId = Date.now().toString() + Math.random().toString(36).substring(2, 7);
-    const timestamp = new Date().toISOString();
-
-    await query(
-      'INSERT INTO visit_logs (id, user_id, path, user_agent, timestamp) VALUES ($1, $2, $3, $4, $5)',
-      [logId, userId, path || '/', userAgent, timestamp]
-    );
-
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+app.post('/api/analytics/log', limitRequests('analytics', 120, 60_000), async (req, res) => {
+  const path = req.body?.path;
+  if (typeof path !== 'string' || path.length > 200 || !path.startsWith('/')) return res.status(400).json({ error: 'Invalid page path' });
+  const routes = ['/', '/alternate', '/landing2', '/login', '/register', '/settings', '/tracker', '/dashboard'];
+  const page = path.startsWith('/task/') ? '/task/:id' : routes.includes(path) ? path : '/other';
+  const user = await getSession(req);
+  await query('INSERT INTO visit_logs (id, user_id, path, user_agent, timestamp) VALUES ($1, $2, $3, $4, $5)', [randomUUID(), user?.id || null, page, null, new Date().toISOString()]);
+  res.status(204).end();
 });
-
 // Get admin analytics metrics (restricted)
 app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res) => {
   try {
@@ -134,7 +172,7 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
 
     // 6. Recent logs (last 20 access entries, with email)
     const recentLogsRes = await query(`
-      SELECT v.id, v.path, v.user_agent, v.timestamp, u.email
+      SELECT v.id, v.path, v.timestamp, u.email
       FROM visit_logs v
       LEFT JOIN users u ON v.user_id = u.id
       ORDER BY v.timestamp DESC
@@ -151,610 +189,334 @@ app.get('/api/admin/analytics', authenticateToken, requireAdmin, async (req, res
       recentLogs
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    nextError(res, err);
   }
 });
 
 
 // --- Auth Endpoints ---
 
-// Register User
-app.post('/api/auth/register', async (req, res) => {
-  try {
-    const { email, password, captchaToken } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
-    }
-    if (password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters long' });
-    }
+function credentials(body) {
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = body?.password;
+  if (email.length > 254 || !/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(email)
+      || typeof password !== 'string' || Buffer.byteLength(password) > 1024) return null;
+  return { email, password };
+}
 
-    // Verify reCAPTCHA
-    const isCaptchaValid = await verifyRecaptcha(captchaToken);
-    if (!isCaptchaValid) {
-      return res.status(400).json({ error: 'reCAPTCHA verification failed. Please try again.' });
-    }
-
-    // Check if user already exists
-    const checkUser = await query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
-    if (checkUser.rows.length > 0) {
-      return res.status(400).json({ error: 'User with this email already exists' });
-    }
-
-    // Hash password
-    const hashedPassword = await bcrypt.hash(password, 10);
-    const userId = Date.now().toString();
-
-    // Insert user
-    await query(
-      'INSERT INTO users (id, email, password, email_enabled, email_time, timezone) VALUES ($1, $2, $3, $4, $5, $6)',
-      [userId, email.toLowerCase(), hashedPassword, false, '09:00', 'Asia/Kolkata']
-    );
-
-    // Generate JWT
-    const token = jwt.sign({ id: userId, email: email.toLowerCase() }, JWT_SECRET, { expiresIn: '7d' });
-
-    res.json({ success: true, token, user: { id: userId, email: email.toLowerCase(), email_enabled: false, email_time: '09:00', timezone: 'Asia/Kolkata' } });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+app.post('/api/auth/register', authRateLimit, async (req, res) => {
+  const input = credentials(req.body);
+  if (!input || input.password.length < 8 || Buffer.byteLength(input.password) > 72) return res.status(400).json({ error: 'Enter a valid email and a password of 8 or more characters (up to 72 bytes).' });
+  if (input.email === adminEmail) return res.status(400).json({ error: 'Use Google to sign in with this email.' });
+  if (!await verifyRecaptcha(req.body.captchaToken)) return res.status(400).json({ error: 'reCAPTCHA verification failed. Please try again.' });
+  const password = await bcrypt.hash(input.password, 10);
+  const { rows } = await query('INSERT INTO users (id, email, password) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING RETURNING id, email', [randomUUID(), input.email, password]);
+  if (!rows.length) return res.status(409).json({ error: 'User with this email already exists' });
+  await signIn(req, res, rows[0]);
 });
 
-// Login User
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    const { email, password, captchaToken } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required' });
-    }
-
-    // Verify reCAPTCHA
-    const isCaptchaValid = await verifyRecaptcha(captchaToken);
-    if (!isCaptchaValid) {
-      return res.status(400).json({ error: 'reCAPTCHA verification failed. Please try again.' });
-    }
-
-    // Find user
-    const { rows } = await query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
-    if (rows.length === 0) {
-      return res.status(401).json({ error: 'Invalid email or password' });
-    }
-
-    const user = rows[0];
-
-    // Check password
-    const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) {
-      return res.status(401).json({ error: 'Invalid email or password' });
-    }
-
-    // Generate JWT
-    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
-
-    res.json({
-      success: true,
-      token,
-      user: { id: user.id, email: user.email, email_enabled: !!user.email_enabled, email_time: user.email_time || '09:00', timezone: user.timezone || 'Asia/Kolkata' }
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+app.post('/api/auth/login', authRateLimit, async (req, res) => {
+  const input = credentials(req.body);
+  if (!input) return res.status(400).json({ error: 'Enter a valid email and password.' });
+  if (!await verifyRecaptcha(req.body.captchaToken)) return res.status(400).json({ error: 'reCAPTCHA verification failed. Please try again.' });
+  const { rows } = await query('SELECT * FROM users WHERE email = $1', [input.email]);
+  const user = rows[0];
+  if (!user || user.password === 'google_oauth_placeholder' || !await bcrypt.compare(input.password, user.password)) {
+    return res.status(401).json({ error: 'Invalid email or password. Google accounts must use Google sign-in.' });
   }
+  await signIn(req, res, user);
 });
 
-// GET Public Config (to expose Google Client ID dynamically to frontend)
+app.post('/api/auth/logout', async (req, res) => {
+  const token = getSessionToken(req);
+  if (token) await query('DELETE FROM sessions WHERE token_hash = $1', [hash(token)]);
+  res.clearCookie(cookieName, cookieOptions).status(204).end();
+});
+
 app.get('/api/auth/config', (req, res) => {
-  res.json({
-    googleClientId: process.env.GOOGLE_CLIENT_ID || null
-  });
+  res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || null, recaptchaSiteKey: process.env.RECAPTCHA_SITE_KEY || '6LeRSiQtAAAAAK2yXmXU28Xr8qSEH8_qmMUBz5ig' });
 });
 
-// POST Google Auth Sign-in / Sign-up
-app.post('/api/auth/google', async (req, res) => {
+app.post('/api/auth/google', authRateLimit, async (req, res) => {
+  const { idToken } = req.body || {};
+  const audience = process.env.GOOGLE_CLIENT_ID;
+  if (!audience) return res.status(503).json({ error: 'Google sign-in is unavailable.' });
+  if (typeof idToken !== 'string' || !idToken || idToken.length > 8000) return res.status(400).json({ error: 'Google ID token is required.' });
+  let payload;
   try {
-    const { idToken, isDemo } = req.body;
-    
-    let email;
-    if (isDemo) {
-      email = 'google-demo-user@gmail.com';
-    } else {
-      if (!idToken) {
-        return res.status(400).json({ error: 'Google ID Token is required' });
-      }
-
-      const googleClientId = process.env.GOOGLE_CLIENT_ID;
-      if (!googleClientId) {
-        return res.status(500).json({ error: 'Google Client ID is not configured on the server' });
-      }
-
-      // Verify ID Token with Google's API
-      const verifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`;
-      const response = await fetch(verifyUrl);
-      if (!response.ok) {
-        return res.status(400).json({ error: 'Invalid Google ID Token' });
-      }
-
-      const payload = await response.json();
-      
-      // Verify audience matches our Google Client ID to prevent spoofing
-      if (payload.aud !== googleClientId) {
-        return res.status(400).json({ error: 'Token audience mismatch' });
-      }
-
-      // Verify email is verified
-      if (payload.email_verified !== 'true' && payload.email_verified !== true) {
-        return res.status(400).json({ error: 'Google email is not verified' });
-      }
-
-      email = payload.email.toLowerCase();
-    }
-
-    // Check if user already exists
-    let { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
-    let user;
-
-    if (rows.length === 0) {
-      // Register user automatically (Google signup)
-      const userId = Date.now().toString();
-      // Generate a secure random password since we use bcrypt
-      const randomPassword = require('crypto').randomBytes(16).toString('hex');
-      const hashedPassword = await bcrypt.hash(randomPassword, 10);
-
-      await query(
-        'INSERT INTO users (id, email, password, email_enabled, email_time, timezone) VALUES ($1, $2, $3, $4, $5, $6)',
-        [userId, email, 'google_oauth_placeholder', false, '09:00', 'Asia/Kolkata']
-      );
-      
-      user = { id: userId, email, email_enabled: false, email_time: '09:00', timezone: 'Asia/Kolkata' };
-    } else {
-      user = rows[0];
-    }
-
-    // Generate JWT
-    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '7d' });
-
-    res.json({
-      success: true,
-      token,
-      user: { id: user.id, email: user.email, email_enabled: !!user.email_enabled, email_time: user.email_time || '09:00', timezone: user.timezone || 'Asia/Kolkata' }
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    const ticket = await googleAuth.verifyIdToken({ idToken, audience });
+    payload = ticket.getPayload();
+  } catch {
+    return res.status(401).json({ error: 'Google could not verify this sign-in.' });
   }
+  if (!payload?.email_verified || !payload.email || !payload.sub) return res.status(401).json({ error: 'Google email is not verified.' });
+  const email = payload.email.toLowerCase();
+  const isAdmin = email === adminEmail && (email.endsWith('@gmail.com') || Boolean(payload.hd));
+  if (email === adminEmail && !isAdmin) return res.status(403).json({ error: 'Admin sign-in requires a Google-managed email address.' });
+  await query('INSERT INTO users (id, email, password) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING', [randomUUID(), email, 'google_oauth_placeholder']);
+  const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
+  const user = rows[0];
+  if (user.password !== 'google_oauth_placeholder' && !isAdmin) return res.status(409).json({ error: 'This address already has a password account. Sign in with your password.' });
+  await query('INSERT INTO google_identities (user_id, subject) VALUES ($1, $2) ON CONFLICT DO NOTHING', [user.id, payload.sub]);
+  const { rows: identities } = await query('SELECT subject FROM google_identities WHERE user_id = $1', [user.id]);
+  if (identities[0]?.subject !== payload.sub) return res.status(409).json({ error: 'This account is linked to a different Google identity.' });
+  if (email.endsWith('@gmail.com') || payload.hd) await query('INSERT INTO verified_emails (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [user.id]);
+  await signIn(req, res, user, isAdmin);
 });
 
-// Get profile details
+app.post('/api/auth/demo', limitRequests('demo', 10, 60_000), async (req, res) => {
+  const id = randomUUID();
+  const email = 'demo-' + id + '@example.invalid';
+  await query('INSERT INTO users (id, email, password) VALUES ($1, $2, $3)', [id, email, 'demo_account']);
+  await signIn(req, res, { id, email });
+});
+
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
-  try {
-    const { rows } = await query('SELECT id, email, email_enabled, email_time, timezone FROM users WHERE id = $1', [req.user.id]);
-    if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
-    
-    const user = rows[0];
-    user.email_enabled = !!user.email_enabled;
-    user.email_time = user.email_time || '09:00';
-    user.timezone = user.timezone || 'Asia/Kolkata';
-
-    res.json(user);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  if (req.user.legacy) await createSession(req, res, req.user);
+  const { rows } = await query('SELECT u.id, u.email, u.email_enabled, u.email_time, u.timezone, (v.user_id IS NOT NULL) AS email_verified FROM users u LEFT JOIN verified_emails v ON v.user_id = u.id WHERE u.id = $1', [req.user.id]);
+  const user = rows[0];
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  res.json({ ...user, email_enabled: Boolean(user.email_enabled), email_verified: Boolean(user.email_verified), is_admin: req.user.is_admin });
+});
+app.post('/api/auth/email/send', authenticateToken, limitRequests('send-email', 3, 600_000, req => req.user.id), async (req, res) => {
+  if (req.user.email.endsWith('@example.invalid')) return res.status(400).json({ error: 'Email delivery is unavailable in demo accounts.' });
+  const { rows } = await query('SELECT user_id FROM verified_emails WHERE user_id = $1', [req.user.id]);
+  if (rows.length) return res.status(409).json({ error: 'This email is already verified.' });
+  const sendMail = configuredMailer();
+  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  await query('INSERT INTO email_challenges (user_id, code_hash, expires_at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at',
+    [req.user.id, hash(req.user.id + ':' + code), Date.now() + 600_000]);
+  await sendMail({ to: req.user.email, subject: 'Verify your MissionChecked email', text: 'Your verification code is ' + code + '. It expires in 10 minutes.' });
+  res.status(204).end();
 });
 
-// Update email notifications toggle and settings preferences
+app.post('/api/auth/email/confirm', authenticateToken, limitRequests('confirm-email', 10, 600_000, req => req.user.id), async (req, res) => {
+  const code = req.body?.code;
+  if (typeof code !== 'string' || !/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Enter the six-digit code from your email.' });
+  const { rows } = await query('SELECT user_id FROM email_challenges WHERE user_id = $1 AND code_hash = $2 AND expires_at > $3',
+    [req.user.id, hash(req.user.id + ':' + code), Date.now()]);
+  if (!rows.length) return res.status(400).json({ error: 'This code is incorrect or has expired.' });
+  await query('INSERT INTO verified_emails (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [req.user.id]);
+  await query('DELETE FROM email_challenges WHERE user_id = $1', [req.user.id]);
+  res.status(204).end();
+});
+
 app.put('/api/auth/settings', authenticateToken, async (req, res) => {
-  try {
-    const { email_enabled, email_time, timezone } = req.body;
-    
-    let tz = timezone;
-    if (tz) {
-      try {
-        Intl.DateTimeFormat(undefined, { timeZone: tz });
-      } catch (e) {
-        return res.status(400).json({ error: 'Invalid timezone.' });
-      }
-    } else {
-      tz = 'Asia/Kolkata';
-    }
-
-    if (email_time !== undefined) {
-      // Validate format of email_time (e.g. HH:MM)
-      const timeRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
-      if (!timeRegex.test(email_time)) {
-        return res.status(400).json({ error: 'Invalid time format. Use HH:MM.' });
-      }
-      await query('UPDATE users SET email_enabled = $1, email_time = $2, timezone = $3 WHERE id = $4', [email_enabled, email_time, tz, req.user.id]);
-      res.json({ success: true, email_enabled, email_time, timezone: tz });
-    } else {
-      if (timezone !== undefined) {
-        await query('UPDATE users SET email_enabled = $1, timezone = $2 WHERE id = $3', [email_enabled, tz, req.user.id]);
-        res.json({ success: true, email_enabled, timezone: tz });
-      } else {
-        await query('UPDATE users SET email_enabled = $1 WHERE id = $2', [email_enabled, req.user.id]);
-        res.json({ success: true, email_enabled });
-      }
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+  const { email_enabled, email_time, timezone } = req.body || {};
+  if (email_enabled !== undefined && typeof email_enabled !== 'boolean') return res.status(400).json({ error: 'Invalid email preference.' });
+  if (email_time !== undefined && (typeof email_time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(email_time))) {
+    return res.status(400).json({ error: 'Invalid time. Use HH:MM.' });
   }
+  if (timezone !== undefined) {
+    try {
+      if (typeof timezone !== 'string' || !timezone) throw new Error('Missing timezone');
+      new Intl.DateTimeFormat('en', { timeZone: timezone });
+    } catch {
+      return res.status(400).json({ error: 'Invalid timezone.' });
+    }
+  }
+  if (email_enabled) {
+    const { rows: verified } = await query('SELECT u.id FROM users u LEFT JOIN verified_emails v ON v.user_id = u.id WHERE u.id = $1 AND (u.email_enabled = $2 OR v.user_id IS NOT NULL)', [req.user.id, true]);
+    if (!verified.length) return res.status(400).json({ error: 'Verify your email address before enabling reminders.' });
+  }
+  const { rows } = await query('UPDATE users SET email_enabled = COALESCE($1, email_enabled), email_time = COALESCE($2, email_time), timezone = COALESCE($3, timezone) WHERE id = $4 RETURNING email_enabled, email_time, timezone',
+    [email_enabled, email_time, timezone, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'User not found.' });
+  res.json({ ...rows[0], success: true, email_enabled: Boolean(rows[0].email_enabled) });
 });
-
 // --- Tasks API ---
-
-// Get tasks by date
-app.get('/api/tasks', authenticateToken, async (req, res) => {
-  try {
-    const { date } = req.query;
-    const user_id = req.user.id;
-    if (!date) return res.status(400).json({ error: 'Date is required' });
-    
-    const { rows } = await query('SELECT * FROM tasks WHERE date = $1 AND user_id = $2 ORDER BY sort_order ASC', [date, user_id]);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Get single task by ID
-app.get('/api/tasks/:id', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const user_id = req.user.id;
-    const { rows } = await query('SELECT * FROM tasks WHERE id = $1 AND user_id = $2', [id, user_id]);
-    if (rows.length === 0) return res.status(404).json({ error: 'Task not found' });
-    res.json(rows[0]);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Create task
-app.post('/api/tasks', authenticateToken, async (req, res) => {
-  try {
-    const { id, title, text, status, date, sort_order } = req.body;
-    const user_id = req.user.id;
-    
-    await query(`
-      INSERT INTO tasks (id, user_id, title, text, status, date, sort_order)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-    `, [id, user_id, title || 'Untitled Task', text, status, date, sort_order]);
-    
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Update task status and order
-app.put('/api/tasks/:id', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { status, sort_order, text, title, priority, ideas, effort_size, effort_time, effort_reasoning } = req.body;
-    const user_id = req.user.id;
-    
-    const { rows } = await query('SELECT * FROM tasks WHERE id = $1 AND user_id = $2', [id, user_id]);
-    if (rows.length === 0) return res.status(404).json({ error: 'Task not found' });
-
-    await query(`
-      UPDATE tasks 
-      SET status = COALESCE($1, status), 
-          sort_order = COALESCE($2, sort_order),
-          text = COALESCE($3, text),
-          title = COALESCE($4, title),
-          priority = COALESCE($5, priority),
-          ideas = COALESCE($6, ideas),
-          effort_size = COALESCE($7, effort_size),
-          effort_time = COALESCE($8, effort_time),
-          effort_reasoning = COALESCE($9, effort_reasoning)
-      WHERE id = $10 AND user_id = $11
-    `, [status, sort_order, text, title, priority, ideas, effort_size, effort_time, effort_reasoning, id, user_id]);
-    
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Delete task
-app.delete('/api/tasks/:id', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const user_id = req.user.id;
-    await query('DELETE FROM tasks WHERE id = $1 AND user_id = $2', [id, user_id]);
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Batch update tasks (for drag and drop reordering)
-app.post('/api/tasks/batch', authenticateToken, async (req, res) => {
-  const client = await pool.connect();
-  try {
-    const { updates } = req.body; // [{ id, status, sort_order }]
-    const user_id = req.user.id;
-    
-    await client.query('BEGIN');
-    for (const u of updates) {
-      await client.query(`
-        UPDATE tasks 
-        SET status = $1, sort_order = $2
-        WHERE id = $3 AND user_id = $4
-      `, [u.status, u.sort_order, u.id, user_id]);
-    }
-    await client.query('COMMIT');
-    
-    res.json({ success: true });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message });
-  } finally {
-    client.release();
-  }
-});
-
-// --- Subtasks API ---
-
-// Get all subtasks for a task
-app.get('/api/tasks/:taskId/subtasks', authenticateToken, async (req, res) => {
-  try {
-    const { taskId } = req.params;
-    const user_id = req.user.id;
-    
-    // Verify task belongs to user
-    const taskCheck = await query('SELECT id FROM tasks WHERE id = $1 AND user_id = $2', [taskId, user_id]);
-    if (taskCheck.rows.length === 0) return res.status(404).json({ error: 'Task not found' });
-    
-    const { rows } = await query('SELECT * FROM subtasks WHERE task_id = $1 ORDER BY id ASC', [taskId]);
-    res.json(rows);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Create a new subtask
-app.post('/api/tasks/:taskId/subtasks', authenticateToken, async (req, res) => {
-  try {
-    const { taskId } = req.params;
-    const { title } = req.body;
-    const user_id = req.user.id;
-    
-    if (!title) return res.status(400).json({ error: 'Subtask title is required' });
-    
-    // Verify task belongs to user
-    const taskCheck = await query('SELECT id FROM tasks WHERE id = $1 AND user_id = $2', [taskId, user_id]);
-    if (taskCheck.rows.length === 0) return res.status(404).json({ error: 'Task not found' });
-    
-    const id = Date.now().toString() + Math.random().toString(36).substring(2, 5);
-    await query(
-      'INSERT INTO subtasks (id, task_id, title, completed) VALUES ($1, $2, $3, $4)',
-      [id, taskId, title, false]
-    );
-    
-    res.json({ success: true, subtask: { id, task_id: taskId, title, completed: false } });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Update a subtask (title or completion status)
-app.put('/api/subtasks/:subtaskId', authenticateToken, async (req, res) => {
-  try {
-    const { subtaskId } = req.params;
-    const { title, completed } = req.body;
-    const user_id = req.user.id;
-    
-    // Verify subtask belongs to task of current user
-    const subtaskCheck = await query(`
-      SELECT s.id 
-      FROM subtasks s
-      JOIN tasks t ON s.task_id = t.id
-      WHERE s.id = $1 AND t.user_id = $2
-    `, [subtaskId, user_id]);
-    
-    if (subtaskCheck.rows.length === 0) return res.status(404).json({ error: 'Subtask not found' });
-    
-    await query(`
-      UPDATE subtasks 
-      SET title = COALESCE($1, title), 
-          completed = COALESCE($2, completed)
-      WHERE id = $3
-    `, [title, completed !== undefined ? completed : null, subtaskId]);
-    
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Delete a subtask
-app.delete('/api/subtasks/:subtaskId', authenticateToken, async (req, res) => {
-  try {
-    const { subtaskId } = req.params;
-    const user_id = req.user.id;
-    
-    // Verify subtask belongs to task of current user
-    const subtaskCheck = await query(`
-      SELECT s.id 
-      FROM subtasks s
-      JOIN tasks t ON s.task_id = t.id
-      WHERE s.id = $1 AND t.user_id = $2
-    `, [subtaskId, user_id]);
-    
-    if (subtaskCheck.rows.length === 0) return res.status(404).json({ error: 'Subtask not found' });
-    
-    await query('DELETE FROM subtasks WHERE id = $1', [subtaskId]);
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// --- Tracker API ---
-
-// Get all tracker items for the logged-in user
-app.get('/api/tracker', authenticateToken, async (req, res) => {
-  try {
-    const user_id = req.user.id;
-    const { rows } = await query(
-      'SELECT * FROM tracker_items WHERE user_id = $1 ORDER BY updated_at DESC',
-      [user_id]
-    );
-    res.json({ items: rows });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Create a new tracker item
-app.post('/api/tracker', authenticateToken, async (req, res) => {
-  try {
-    const { title, type, status, priority, description, links } = req.body;
-    const user_id = req.user.id;
-
-    if (!title || !title.trim()) {
-      return res.status(400).json({ error: 'Title is required' });
-    }
-
-    const validTypes = ['Feature', 'Bug', 'Task', 'Improvement'];
-    const validStatuses = ['To Do', 'In Progress', 'Done', 'Blocked'];
-    const validPriorities = ['High', 'Medium', 'Low'];
-
-    const itemType = validTypes.includes(type) ? type : 'Task';
-    const itemStatus = validStatuses.includes(status) ? status : 'To Do';
-    const itemPriority = validPriorities.includes(priority) ? priority : 'Medium';
-    const itemDesc = description ? description.trim() : null;
-    const itemLinks = links ? (typeof links === 'string' ? links : JSON.stringify(links)) : null;
-
-    const id = Date.now().toString() + Math.random().toString(36).substring(2, 7);
-    const now = new Date().toISOString();
-
-    await query(
-      'INSERT INTO tracker_items (id, user_id, title, type, status, priority, description, links, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
-      [id, user_id, title.trim(), itemType, itemStatus, itemPriority, itemDesc, itemLinks, now, now]
-    );
-
-    res.json({
-      success: true,
-      item: { id, user_id, title: title.trim(), type: itemType, status: itemStatus, priority: itemPriority, description: itemDesc, links: itemLinks, created_at: now, updated_at: now }
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Update a tracker item
-app.put('/api/tracker/:id', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { title, type, status, priority, description, links } = req.body;
-    const user_id = req.user.id;
-
-    const { rows } = await query('SELECT * FROM tracker_items WHERE id = $1 AND user_id = $2', [id, user_id]);
-    if (rows.length === 0) return res.status(404).json({ error: 'Tracker item not found' });
-
-    const existing = rows[0];
-    const updatedTitle = title !== undefined ? title.trim() : existing.title;
-    const updatedType = type !== undefined ? type : existing.type;
-    const updatedStatus = status !== undefined ? status : existing.status;
-    const updatedPriority = priority !== undefined ? priority : existing.priority;
-    const updatedDesc = description !== undefined ? description : existing.description;
-    let updatedLinks = existing.links;
-    if (links !== undefined) {
-      updatedLinks = typeof links === 'string' ? links : JSON.stringify(links);
-    }
-
-    const now = new Date().toISOString();
-
-    await query(`
-      UPDATE tracker_items
-      SET title = $1,
-          type = $2,
-          status = $3,
-          priority = $4,
-          description = $5,
-          links = $6,
-          updated_at = $7
-      WHERE id = $8 AND user_id = $9
-    `, [updatedTitle, updatedType, updatedStatus, updatedPriority, updatedDesc, updatedLinks, now, id, user_id]);
-
-    res.json({
-      success: true,
-      item: {
-        ...existing,
-        title: updatedTitle,
-        type: updatedType,
-        status: updatedStatus,
-        priority: updatedPriority,
-        description: updatedDesc,
-        links: updatedLinks,
-        updated_at: now
-      }
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Delete a tracker item
-app.delete('/api/tracker/:id', authenticateToken, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const user_id = req.user.id;
-    await query('DELETE FROM tracker_items WHERE id = $1 AND user_id = $2', [id, user_id]);
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Simple in-memory store for rate limiting AI requests to protect Groq free tier API limits
-const aiRateLimits = new Map(); // key: userId, value: { count, resetTime, lastRequestTime }
-
-const aiRateLimiter = (req, res, next) => {
-  const userId = req.user?.id || 'anonymous';
-  const now = Date.now();
-  
-  if (!aiRateLimits.has(userId)) {
-    aiRateLimits.set(userId, {
-      count: 1,
-      resetTime: now + 60 * 1000, // 1 minute window
-      lastRequestTime: now
-    });
-    return next();
-  }
-  
-  const limit = aiRateLimits.get(userId);
-  
-  // Cooldown check: minimum 3 seconds between requests to avoid accidental spam
-  if (now - limit.lastRequestTime < 3000) {
-    return res.status(429).json({
-      error: 'Please wait a few seconds before asking the AI again.'
-    });
-  }
-  
-  // Reset window check
-  if (now > limit.resetTime) {
-    limit.count = 1;
-    limit.resetTime = now + 60 * 1000;
-    limit.lastRequestTime = now;
-    return next();
-  }
-  
-  // Max 5 requests per minute per user
-  if (limit.count >= 5) {
-    const secondsLeft = Math.ceil((limit.resetTime - now) / 1000);
-    return res.status(429).json({
-      error: `Too many AI requests. Please try again in ${secondsLeft} seconds.`
-    });
-  }
-  
-  limit.count += 1;
-  limit.lastRequestTime = now;
-  next();
+const taskStatuses = ['todo', 'in-progress', 'done'];
+const priorities = ['High', 'Medium', 'Low'];
+const taskLimits = { title: 250, text: 3_900_000, ideas: 100_000, effort_size: 50, effort_time: 100, effort_reasoning: 10_000 };
+const isOrder = value => Number.isInteger(value) && value >= 0 && value <= 2_147_483_647;
+const isDate = value => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 };
+function validTaskFields(fields) {
+  return Object.entries(taskLimits).every(([key, max]) => fields[key] === undefined
+    || (typeof fields[key] === 'string' && Buffer.byteLength(fields[key]) <= max && (key !== 'title' || fields[key].trim())))
+    && (fields.status === undefined || taskStatuses.includes(fields.status))
+    && (fields.date === undefined || isDate(fields.date))
+    && (fields.sort_order === undefined || isOrder(fields.sort_order))
+    && (fields.priority === undefined || priorities.includes(fields.priority));
+}
+
+app.get('/api/tasks', authenticateToken, async (req, res) => {
+  const { date } = req.query;
+  if (!isDate(date)) return res.status(400).json({ error: 'Choose a valid task date.' });
+  const columns = req.query.view === 'board' ? 'id, title, status, date, sort_order, priority' : '*';
+  const { rows } = await query('SELECT ' + columns + ' FROM tasks WHERE date = $1 AND user_id = $2 ORDER BY sort_order, id', [date, req.user.id]);
+  res.json(rows);
+});
+
+app.get('/api/tasks/:id', authenticateToken, async (req, res) => {
+  const { rows } = await query('SELECT * FROM tasks WHERE id = $1 AND user_id = $2', [req.params.id, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Task not found.' });
+  res.json(rows[0]);
+});
+
+app.post('/api/tasks', authenticateToken, async (req, res) => {
+  const fields = req.body || {};
+  if (!validTaskFields(fields) || !fields.title || !fields.date) return res.status(400).json({ error: 'Enter a valid title, date, and task details.' });
+  const { title, text = '', status = 'todo', date } = fields;
+  const id = typeof fields.id === 'string' && /^\d{13}$/.test(fields.id) ? fields.id : randomUUID();
+  const { rows } = await query('INSERT INTO tasks (id, user_id, title, text, status, date, sort_order) VALUES ($1, $2, $3, $4, $5, $6, COALESCE((SELECT MAX(sort_order) FROM tasks WHERE user_id = $7 AND date = $8 AND status = $9), -1) + 1) RETURNING *',
+    [id, req.user.id, title.trim(), text, status, date, req.user.id, date, status]);
+  res.status(201).json(rows[0]);
+});
+
+app.put('/api/tasks/:id', authenticateToken, async (req, res) => {
+  const fields = req.body || {};
+  if (!validTaskFields(fields)) return res.status(400).json({ error: 'Invalid task details.' });
+  const { status, sort_order, text, title, priority, ideas, effort_size, effort_time, effort_reasoning, date } = fields;
+  const { rows } = await query(
+    'UPDATE tasks SET status = COALESCE($1, status), sort_order = COALESCE($2, sort_order), text = COALESCE($3, text), title = COALESCE($4, title), priority = COALESCE($5, priority), ideas = COALESCE($6, ideas), effort_size = COALESCE($7, effort_size), effort_time = COALESCE($8, effort_time), effort_reasoning = COALESCE($9, effort_reasoning), date = COALESCE($10, date) WHERE id = $11 AND user_id = $12 RETURNING *',
+    [status, sort_order, text, title?.trim(), priority, ideas, effort_size, effort_time, effort_reasoning, date, req.params.id, req.user.id]
+  );
+  if (!rows.length) return res.status(404).json({ error: 'Task not found.' });
+  res.json(rows[0]);
+});
+
+app.delete('/api/tasks/:id', authenticateToken, async (req, res) => {
+  const { rows } = await query('DELETE FROM tasks WHERE id = $1 AND user_id = $2 RETURNING id', [req.params.id, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Task not found.' });
+  res.status(204).end();
+});
+
+app.post('/api/tasks/batch', authenticateToken, async (req, res) => {
+  const { updates } = req.body || {};
+  if (!Array.isArray(updates) || updates.length < 1 || updates.length > 200
+      || !updates.every(update => typeof update?.id === 'string' && update.id.length <= 255 && taskStatuses.includes(update.status) && isOrder(update.sort_order))
+      || new Set(updates.map(update => update.id)).size !== updates.length) {
+    return res.status(400).json({ error: 'Invalid task order.' });
+  }
+  const values = updates.map((_, index) => {
+    const start = index * 3;
+    return '(CAST($' + (start + 1) + ' AS TEXT), CAST($' + (start + 2) + ' AS TEXT), CAST($' + (start + 3) + ' AS INTEGER))';
+  }).join(', ');
+  const params = updates.flatMap(update => [update.id, update.status, update.sort_order]);
+  const sql = 'WITH changes(id, status, sort_order) AS (VALUES ' + values + '), '
+    + 'owned AS (SELECT t.id FROM tasks t JOIN changes c ON c.id = t.id WHERE t.user_id = $' + (params.length + 1) + ') '
+    + 'UPDATE tasks SET status = changes.status, sort_order = changes.sort_order FROM changes '
+    + 'WHERE tasks.id = changes.id AND tasks.id IN (SELECT id FROM owned) AND (SELECT COUNT(*) FROM owned) = ' + updates.length + ' RETURNING tasks.id';
+  const { rows } = await query(sql, [...params, req.user.id]);
+  if (rows.length !== updates.length) return res.status(404).json({ error: 'One or more tasks could not be found.' });
+  res.status(204).end();
+});
+// --- Subtasks API ---
+const validTitle = title => typeof title === 'string' && Boolean(title.trim()) && title.length <= 250;
+
+app.get('/api/tasks/:taskId/subtasks', authenticateToken, async (req, res) => {
+  const { taskId } = req.params;
+  const { rows: tasks } = await query('SELECT id FROM tasks WHERE id = $1 AND user_id = $2', [taskId, req.user.id]);
+  if (!tasks.length) return res.status(404).json({ error: 'Task not found.' });
+  const { rows } = await query('SELECT s.* FROM subtasks s JOIN tasks t ON t.id = s.task_id WHERE t.id = $1 AND t.user_id = $2 ORDER BY s.id', [taskId, req.user.id]);
+  res.json(rows.map(row => ({ ...row, completed: Boolean(row.completed) })));
+});
+
+async function insertSubtasks(req, res, titles) {
+  if (!Array.isArray(titles) || !titles.length || titles.length > 30 || !titles.every(validTitle)) {
+    return res.status(400).json({ error: 'Enter 1 to 30 valid subtask titles.' });
+  }
+  const now = Date.now();
+  const values = titles.map((_, index) => '(CAST($' + (index * 2 + 1) + ' AS TEXT), CAST($' + (index * 2 + 2) + ' AS TEXT))').join(', ');
+  const params = titles.flatMap((title, index) => [now + '-' + String(index).padStart(2, '0') + '-' + randomUUID(), title.trim()]);
+  const sql = 'WITH input(id, title) AS (VALUES ' + values + ') INSERT INTO subtasks (id, task_id, title) '
+    + 'SELECT input.id, t.id, input.title FROM input CROSS JOIN tasks t WHERE t.id = $' + (params.length + 1)
+    + ' AND t.user_id = $' + (params.length + 2) + ' RETURNING id, task_id, title, completed';
+  const { rows } = await query(sql, [...params, req.params.taskId, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Task not found.' });
+  res.status(201).json({ subtasks: rows.map(row => ({ ...row, completed: Boolean(row.completed) })) });
+}
+
+app.post('/api/tasks/:taskId/subtasks', authenticateToken, (req, res) => insertSubtasks(req, res, [req.body?.title]));
+app.post('/api/tasks/:taskId/subtasks/batch', authenticateToken, (req, res) => insertSubtasks(req, res, req.body?.titles));
+
+app.put('/api/subtasks/:subtaskId', authenticateToken, async (req, res) => {
+  const { title, completed } = req.body || {};
+  if ((title !== undefined && !validTitle(title)) || (completed !== undefined && typeof completed !== 'boolean')) {
+    return res.status(400).json({ error: 'Invalid subtask details.' });
+  }
+  const { rows } = await query('UPDATE subtasks SET title = COALESCE($1, title), completed = COALESCE($2, completed) WHERE id = $3 AND task_id IN (SELECT id FROM tasks WHERE user_id = $4) RETURNING id',
+    [title?.trim(), completed, req.params.subtaskId, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Subtask not found.' });
+  res.status(204).end();
+});
+
+app.delete('/api/subtasks/:subtaskId', authenticateToken, async (req, res) => {
+  const { rows } = await query('DELETE FROM subtasks WHERE id = $1 AND task_id IN (SELECT id FROM tasks WHERE user_id = $2) RETURNING id', [req.params.subtaskId, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Subtask not found.' });
+  res.status(204).end();
+});
+
+const trackerTypes = ['Feature', 'Bug', 'Task', 'Improvement'];
+const trackerStatuses = ['To Do', 'In Progress', 'Done', 'Blocked'];
+const trackerPriorities = ['High', 'Medium', 'Low'];
+
+function isTrackerLink(link) {
+  if (typeof link?.id !== 'string' || link.id.length > 100 || typeof link.label !== 'string' || link.label.length > 250
+      || typeof link.url !== 'string' || link.url.length > 2_000) return false;
+  try {
+    return ['http:', 'https:'].includes(new URL(link.url).protocol);
+  } catch {
+    return false;
+  }
+}
+
+function trackerInput(body) {
+  const { title, type, status, priority, description, links } = body || {};
+  if (title !== undefined && !validTitle(title)) return null;
+  if (type !== undefined && !trackerTypes.includes(type)) return null;
+  if (status !== undefined && !trackerStatuses.includes(status)) return null;
+  if (priority !== undefined && !trackerPriorities.includes(priority)) return null;
+  if (description != null && (typeof description !== 'string' || description.length > 20_000)) return null;
+  if (links !== undefined && (!Array.isArray(links) || links.length > 25 || !links.every(isTrackerLink))) return null;
+  return { title: title?.trim(), type, status, priority, description: description === null ? '' : description?.trim(), links: links === undefined ? undefined : JSON.stringify(links) };
+}
+
+app.get('/api/tracker', authenticateToken, async (req, res) => {
+  const { rows } = await query('SELECT * FROM tracker_items WHERE user_id = $1 ORDER BY updated_at DESC, id', [req.user.id]);
+  res.json({ items: rows });
+});
+
+app.post('/api/tracker', authenticateToken, async (req, res) => {
+  const item = trackerInput(req.body);
+  if (!item?.title) return res.status(400).json({ error: 'Enter a valid tracker title and details. Links must use HTTP or HTTPS.' });
+  const { title, type = 'Task', status = 'To Do', priority = 'Medium', description = '', links = '[]' } = item;
+  const now = new Date().toISOString();
+  const { rows } = await query('INSERT INTO tracker_items (id, user_id, title, type, status, priority, description, links, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
+    [randomUUID(), req.user.id, title, type, status, priority, description, links, now, now]);
+  res.status(201).json({ success: true, item: rows[0] });
+});
+
+app.put('/api/tracker/:id', authenticateToken, async (req, res) => {
+  const item = trackerInput(req.body);
+  if (!item) return res.status(400).json({ error: 'Invalid tracker details. Links must use HTTP or HTTPS.' });
+  const { title, type, status, priority, description, links } = item;
+  const ifUnmodified = req.get('If-Match');
+  const condition = ifUnmodified ? ' AND updated_at = $10' : '';
+  const args = [title, type, status, priority, description, links, new Date().toISOString(), req.params.id, req.user.id];
+  if (ifUnmodified) args.push(ifUnmodified);
+  const { rows } = await query('UPDATE tracker_items SET title = COALESCE($1, title), type = COALESCE($2, type), status = COALESCE($3, status), priority = COALESCE($4, priority), description = COALESCE($5, description), links = COALESCE($6, links), updated_at = $7 WHERE id = $8 AND user_id = $9' + condition + ' RETURNING *', args);
+  if (!rows.length) return res.status(ifUnmodified ? 409 : 404).json({ error: ifUnmodified ? 'This item changed. Reload it and try again.' : 'Tracker item not found.' });
+  res.json({ success: true, item: rows[0] });
+});
+
+app.delete('/api/tracker/:id', authenticateToken, async (req, res) => {
+  const { rows } = await query('DELETE FROM tracker_items WHERE id = $1 AND user_id = $2 RETURNING id', [req.params.id, req.user.id]);
+  if (!rows.length) return res.status(404).json({ error: 'Tracker item not found.' });
+  res.status(204).end();
+});
+const aiRateLimiter = limitRequests('ai', 5, 60_000, req => req.user.id);
 
 // POST /api/ai
 app.post('/api/ai', authenticateToken, aiRateLimiter, async (req, res) => {
-  const { action, text, taskTitle, taskDescription } = req.body;
+  const { action, text, taskTitle, taskDescription } = req.body || {};
+  if ([text, taskTitle, taskDescription].some(value => value != null && (typeof value !== 'string' || value.length > 30_000))) {
+    return res.status(400).json({ error: 'Shorten the task before sending it to the AI assistant.' });
+  }
 
   if (!action) {
     return res.status(400).json({ error: 'Action is required' });
@@ -882,6 +644,7 @@ Example response format:
 
   const callGroq = async () => {
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      signal: AbortSignal.timeout(12_000),
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -914,7 +677,7 @@ Example response format:
     try {
       return JSON.parse(content);
     } catch (err) {
-      console.error('Failed to parse Groq response content as JSON:', content);
+      console.error('Failed to parse Groq response as JSON');
       throw new Error('AI response was not in valid JSON format. Please try again.');
     }
   };
@@ -950,180 +713,41 @@ Example response format:
     return res.status(429).json({ error: 'AI Assistant rate limit reached. Please wait a moment before trying again.' });
   }
 
-  res.status(lastError.status || 500).json({ error: lastError.message || 'An error occurred while calling the AI Assistant.' });
+  res.status(502).json({ error: 'The AI service could not complete this request. Please try again.' });
 });
 
-// Daily Cron Job to email pending tasks
 app.get('/api/cron/email', async (req, res) => {
-  // Simple validation for Vercel Cron Secret (if configured)
-  const authHeader = req.headers.authorization;
-  if (process.env.CRON_SECRET && authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  const secret = process.env.CRON_SECRET;
+  const expected = Buffer.from('Bearer ' + (secret || ''));
+  const supplied = Buffer.from(req.get('authorization') || '');
+  if (!secret || supplied.length !== expected.length || !timingSafeEqual(expected, supplied)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  const { sendDueEmails } = require('./reminders');
+  const now = new Date();
+  await query('DELETE FROM email_challenges WHERE expires_at <= $1', [now.getTime()]);
+  await query('DELETE FROM sessions WHERE expires_at <= $1', [now.getTime()]);
+  await query('DELETE FROM rate_limits WHERE expires_at <= $1', [now.getTime()]);
+  await query('DELETE FROM email_deliveries WHERE local_date < $1', [new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10)]);
+  const results = await sendDueEmails(now);
+  res.status(results.failed ? 502 : 200).json(results);
+});
+function nextError(res, err) {
+  console.error('API request failed:', err);
+  res.status(500).json({ error: 'The server could not complete the request.' });
+}
 
-  try {
-    // Check for required SMTP environment variables
-    if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
-      console.warn('SMTP configuration is incomplete in .env file.');
-      return res.status(400).json({ error: 'SMTP configurations are missing in environment.' });
-    }
-
-    // Query all users and filter active notification settings in Javascript
-    // Filter users whose preferred email summary hour matches the current hour in their local timezone
-    const { rows: allUsers } = await query("SELECT id, email, email_enabled, email_time, timezone FROM users");
-    const activeUsers = allUsers.filter(u => {
-      if (!u.email_enabled) return false;
-      const tz = u.timezone || 'Asia/Kolkata';
-      
-      let userHour = new Date().toLocaleTimeString('en-US', {
-        hour12: false,
-        hour: '2-digit',
-        timeZone: tz
-      });
-      if (userHour === '24') userHour = '00';
-      userHour = userHour.padStart(2, '0');
-      
-      const userTime = u.email_time || '09:00';
-      const targetHour = userTime.split(':')[0];
-      return userHour === targetHour;
-    });
-
-    if (activeUsers.length === 0) {
-      console.log('No users match the current email cron hour.');
-      return res.json({ success: true, message: 'No users match the current email cron hour.' });
-    }
-
-    const nodemailer = require('nodemailer');
-    const transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port: parseInt(process.env.SMTP_PORT || '587'),
-      secure: process.env.SMTP_PORT === '465',
-      auth: {
-        user: process.env.SMTP_USER,
-        pass: process.env.SMTP_PASS,
-      },
-    });
-
-    let sentCount = 0;
-    let failCount = 0;
-
-    for (const user of activeUsers) {
-      try {
-        const tz = user.timezone || 'Asia/Kolkata';
-        
-        // Get current date in user's timezone (YYYY-MM-DD)
-        const formatter = new Intl.DateTimeFormat('en-US', {
-          timeZone: tz,
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit'
-        });
-        const [{ value: month }, , { value: day }, , { value: year }] = formatter.formatToParts(new Date());
-        const todayLocal = `${year}-${month}-${day}`;
-
-        // Get local day of week to determine if it is Monday (1)
-        const localDate = new Date(new Date().toLocaleString('en-US', { timeZone: tz }));
-        const isMondayLocal = localDate.getDay() === 1;
-
-        // Helper to format an overdue badge
-        const formatTaskDateLocal = (taskDate) => {
-          if (taskDate < todayLocal) {
-            return ` <span style="color: #ef4444; font-size: 11px; font-weight: bold; background-color: #fef2f2; padding: 2px 6px; border-radius: 4px; margin-left: 8px; border: 1px solid #fee2e2;">Overdue: ${taskDate}</span>`;
-          }
-          return '';
-        };
-
-        // Query tasks for this specific user
-        const sqlQuery = isMondayLocal
-          ? "SELECT * FROM tasks WHERE user_id = $1 AND date <= $2 AND status != 'done' ORDER BY date ASC, status, sort_order"
-          : "SELECT * FROM tasks WHERE user_id = $1 AND date = $2 AND status != 'done' ORDER BY status, sort_order";
-
-        const { rows: userTasks } = await query(sqlQuery, [user.id, todayLocal]);
-
-        if (userTasks.length === 0) {
-          continue; // skip users with no pending tasks
-        }
-
-        const todoTasks = userTasks.filter(t => t.status === 'todo');
-        const inProgressTasks = userTasks.filter(t => t.status === 'in-progress');
-
-        const localDisplayDate = new Date(todayLocal).toLocaleDateString('en-US', { 
-          weekday: 'long', 
-          month: 'long', 
-          day: 'numeric' 
-        });
-
-        let htmlContent = `
-          <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1a202c; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
-            <h2 style="color: #6366f1; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-top: 0; font-size: 22px;">📋 Daily Pending Tasks Summary</h2>
-            <p style="font-size: 15px; color: #4a5568; margin-bottom: 20px;">
-              Hello, here is your summary of pending tasks as of today, <strong>${localDisplayDate}</strong>:
-            </p>
-        `;
-
-        if (todoTasks.length > 0) {
-          htmlContent += `
-            <h3 style="color: #ec4899; margin-top: 24px; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;">📌 To Do (${todoTasks.length})</h3>
-            <ul style="padding-left: 20px; margin: 8px 0; line-height: 1.6; color: #2d3748;">
-              ${todoTasks.map(t => `
-                <li style="margin-bottom: 14px;">
-                  <strong style="font-size: 15px;">${t.title}</strong>${formatTaskDateLocal(t.date)}
-                  ${t.text ? `<div style="color: #718096; font-size: 13px; margin-top: 4px; padding-left: 8px; border-left: 2px solid #edf2f7;">${t.text.replace(/<[^>]*>/g, '')}</div>` : ''}
-                </li>
-              `).join('')}
-            </ul>
-          `;
-        }
-
-        if (inProgressTasks.length > 0) {
-          htmlContent += `
-            <h3 style="color: #eab308; margin-top: 24px; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;">⏳ In Progress (${inProgressTasks.length})</h3>
-            <ul style="padding-left: 20px; margin: 8px 0; line-height: 1.6; color: #2d3748;">
-              ${inProgressTasks.map(t => `
-                <li style="margin-bottom: 14px;">
-                  <strong style="font-size: 15px;">${t.title}</strong>${formatTaskDateLocal(t.date)}
-                  ${t.text ? `<div style="color: #718096; font-size: 13px; margin-top: 4px; padding-left: 8px; border-left: 2px solid #edf2f7;">${t.text.replace(/<[^>]*>/g, '')}</div>` : ''}
-                </li>
-              `).join('')}
-            </ul>
-          `;
-        }
-
-        htmlContent += `
-            <div style="margin-top: 36px; padding-top: 16px; border-top: 1px solid #edf2f7; font-size: 11px; color: #a0aec0; text-align: center;">
-              This is an automated notification from your Daily Task Manager (MissionChecked). You can disable these in your Settings.
-            </div>
-          </div>
-        `;
-
-        const mailOptions = {
-          from: process.env.EMAIL_FROM || process.env.SMTP_USER,
-          to: user.email,
-          subject: isMondayLocal
-            ? `📋 MissionChecked: Weekly Task Overview (All Pending)`
-            : `📋 MissionChecked: Pending Tasks for ${todayLocal}`,
-          html: htmlContent,
-        };
-
-        await transporter.sendMail(mailOptions);
-        sentCount++;
-      } catch (err) {
-        console.error(`Failed to send email to ${user.email}:`, err);
-        failCount++;
-      }
-    }
-
-    console.log(`Daily tasks email cron finished. Sent: ${sentCount}, Failed: ${failCount}`);
-    res.json({ success: true, sent: sentCount, failed: failCount });
-  } catch (err) {
-    console.error('Failed to execute daily tasks email cron job:', err);
-    res.status(500).json({ error: err.message });
-  }
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'The request is too large.' });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON request.' });
+  if (err.status === 503) return res.status(503).json({ error: err.message });
+  nextError(res, err);
 });
 
 // Export app for Vercel
 if (require.main === module) {
-  const PORT = 3001;
+  const PORT = Number(process.env.PORT || 3001);
   app.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });

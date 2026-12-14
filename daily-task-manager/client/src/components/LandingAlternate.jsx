@@ -3,24 +3,28 @@ import { Link } from 'react-router-dom';
 import { CheckSquare, ArrowRight, Sparkles } from 'lucide-react';
 import { startFaviconAnimation } from '../utils/animatedFavicon';
 
+const words = ['productivity', 'ambitions', 'workflows', 'routines'];
+
 export default function LandingAlternate() {
-  const words = ['productivity', 'ambitions', 'workflows', 'routines'];
   const [wordIndex, setWordIndex] = useState(0);
   const [animationClass, setAnimationClass] = useState('word-slide-in');
 
   useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let timer;
     // Start canvas-based animated favicon (sky blue theme)
     const stopAnimation = startFaviconAnimation('skyblue');
 
     const interval = setInterval(() => {
       setAnimationClass('word-slide-out');
-      setTimeout(() => {
+      timer = setTimeout(() => {
         setWordIndex((prev) => (prev + 1) % words.length);
         setAnimationClass('word-slide-in');
       }, 450); // match animation duration
     }, 3200);
 
     return () => {
+      clearTimeout(timer);
       clearInterval(interval);
       stopAnimation();
     };
