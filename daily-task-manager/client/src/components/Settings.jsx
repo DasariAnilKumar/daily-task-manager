@@ -1,20 +1,34 @@
-import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import React, { useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useAuth } from '../context/auth';
+import { Dialog } from './Dialog';
 import { apiFetch } from '../utils/api';
 import { Bell, Shield, ArrowRight } from 'lucide-react';
 
 export default function Settings() {
   const { user, setUser, logout } = useAuth();
-  const [emailEnabled, setEmailEnabled] = useState(false);
-  const [emailTime, setEmailTime] = useState('09:00');
-  const [timezone, setTimezone] = useState('Asia/Kolkata');
+  const [params, setParams] = useSearchParams();
+  const emailEnabled = Boolean(user?.email_enabled);
+  const emailTime = user?.email_time || '09:00';
+  const timezone = user?.timezone || 'Asia/Kolkata';
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
-  const [showTimeModal, setShowTimeModal] = useState(false);
-  const [tempTime, setTempTime] = useState('09:00');
-  const [tempTimezone, setTempTimezone] = useState('Asia/Kolkata');
+  const [error, setError] = useState('');
+  const [openModal, setOpenModal] = useState(false);
+  const [codeSent, setCodeSent] = useState(false);
+  const [code, setCode] = useState('');
+  const showTimeModal = Boolean(user?.email_verified) && (openModal || (params.get('enable') === '1' && !emailEnabled));
+  const [tempTime, setTempTime] = useState(emailTime);
+  const [tempTimezone, setTempTimezone] = useState(timezone);
 
+  function setShowTimeModal(open) {
+    setOpenModal(open);
+    if (!open && params.has('enable')) setParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('enable');
+      return next;
+    }, { replace: true });
+  }
   const timeOptions = [
     { value: '00:00', label: '12:00 AM' },
     { value: '01:00', label: '1:00 AM' },
@@ -43,10 +57,10 @@ export default function Settings() {
   ];
 
   const allTimezones = React.useMemo(() => {
-    let list = [];
+    let list;
     try {
       list = Intl.supportedValuesOf('timeZone');
-    } catch (e) {
+    } catch {
       list = [
         'UTC',
         'Africa/Cairo',
@@ -108,18 +122,19 @@ export default function Settings() {
         'Pacific/Honolulu'
       ];
     }
+    list = [...new Set(['UTC', 'Asia/Kolkata', user?.timezone, ...list].filter(Boolean))];
     const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (local && !list.includes(local)) {
       list.push(local);
     }
     return list.sort();
-  }, []);
+  }, [user?.timezone]);
 
   const getTimezoneAbbr = React.useCallback((tz) => {
     try {
       const formatted = new Date().toLocaleDateString('en-US', { day: 'numeric', timeZone: tz, timeZoneName: 'short' });
       return formatted.split(', ')[1] || tz;
-    } catch (e) {
+    } catch {
       return tz;
     }
   }, []);
@@ -149,30 +164,31 @@ export default function Settings() {
         return `${displayLabel} (${offsetPart} - ${abbrPart})`;
       }
       return `${displayLabel} (${offsetPart})`;
-    } catch (e) {
+    } catch {
       return tz.replace('_', ' ');
     }
   }, []);
 
-  const defaultTz = 'Asia/Kolkata';
-
-  useEffect(() => {
-    if (user) {
-      setEmailEnabled(!!user.email_enabled);
-      setEmailTime(user.email_time || '09:00');
-      setTimezone(user.timezone || defaultTz);
+  async function verifyEmail(event) {
+    event.preventDefault();
+    setSaving(true);
+    setError('');
+    setSuccessMsg('');
+    try {
+      if (codeSent) {
+        await apiFetch('/api/auth/email/confirm', { method: 'POST', body: JSON.stringify({ code }) });
+        setUser(previous => ({ ...previous, email_verified: true }));
+        setSuccessMsg('Email address verified.');
+      } else {
+        await apiFetch('/api/auth/email/send', { method: 'POST' });
+        setCodeSent(true);
+      }
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSaving(false);
     }
-  }, [user]);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('enable') === '1' && !emailEnabled && !showTimeModal) {
-      setTempTime(emailTime);
-      setTempTimezone(timezone);
-      setShowTimeModal(true);
-      window.history.replaceState(null, '', window.location.pathname);
-    }
-  }, [emailEnabled, emailTime, timezone, showTimeModal]);
+  }
 
   const handleToggleClick = () => {
     if (!emailEnabled) {
@@ -185,6 +201,7 @@ export default function Settings() {
   };
 
   const handleDisableEmail = async () => {
+    setError('');
     setSaving(true);
     setSuccessMsg('');
     try {
@@ -193,19 +210,20 @@ export default function Settings() {
         body: JSON.stringify({ email_enabled: false }),
       });
       if (res.ok) {
-        setEmailEnabled(false);
+
         setUser(prev => ({ ...prev, email_enabled: false }));
         setSuccessMsg('Daily email notifications disabled.');
         setTimeout(() => setSuccessMsg(''), 3000);
       }
     } catch (err) {
-      console.error('Failed to save email settings:', err);
+      setError(err.message);
     } finally {
       setSaving(false);
     }
   };
 
   const handleConfirmEnableEmail = async () => {
+    setError('');
     setSaving(true);
     setSuccessMsg('');
     try {
@@ -218,9 +236,9 @@ export default function Settings() {
         }),
       });
       if (res.ok) {
-        setEmailEnabled(true);
-        setEmailTime(tempTime);
-        setTimezone(tempTimezone);
+
+
+
         setUser(prev => ({ ...prev, email_enabled: true, email_time: tempTime, timezone: tempTimezone }));
         const selectedLabel = timeOptions.find(o => o.value === tempTime)?.label || tempTime;
         const abbr = getTimezoneAbbr(tempTimezone);
@@ -229,7 +247,7 @@ export default function Settings() {
         setShowTimeModal(false);
       }
     } catch (err) {
-      console.error('Failed to enable email settings:', err);
+      setError(err.message);
     } finally {
       setSaving(false);
     }
@@ -237,7 +255,8 @@ export default function Settings() {
 
   const handleTimeChange = async (e) => {
     const newTime = e.target.value;
-    setEmailTime(newTime);
+
+    setError('');
     setSaving(true);
     setSuccessMsg('');
     try {
@@ -257,7 +276,7 @@ export default function Settings() {
         setTimeout(() => setSuccessMsg(''), 3000);
       }
     } catch (err) {
-      console.error('Failed to save email time setting:', err);
+      setError(err.message);
     } finally {
       setSaving(false);
     }
@@ -265,7 +284,8 @@ export default function Settings() {
 
   const handleTimezoneChange = async (e) => {
     const newTimezone = e.target.value;
-    setTimezone(newTimezone);
+
+    setError('');
     setSaving(true);
     setSuccessMsg('');
     try {
@@ -279,13 +299,13 @@ export default function Settings() {
       });
       if (res.ok) {
         setUser(prev => ({ ...prev, timezone: newTimezone }));
-        const selectedLabel = timeOptions.find(o => o.value === emailTime)?.label || emailTime;
+
         const abbr = getTimezoneAbbr(newTimezone);
         setSuccessMsg(`Delivery timezone updated to ${abbr} (${newTimezone}).`);
         setTimeout(() => setSuccessMsg(''), 3000);
       }
     } catch (err) {
-      console.error('Failed to save email timezone setting:', err);
+      setError(err.message);
     } finally {
       setSaving(false);
     }
@@ -345,6 +365,16 @@ export default function Settings() {
               <Bell size={20} color="var(--primary-color)" /> Notification Preferences
             </h2>
             
+            {!user?.email_verified && (
+              <form onSubmit={verifyEmail} style={{ display: 'grid', gap: '8px', justifyItems: 'start', paddingBottom: '12px' }}>
+                <p>Verify your email address before enabling new task reminders.</p>
+                {codeSent && <label>Verification code <input className="form-input" value={code} onChange={event => setCode(event.target.value)} inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required /></label>}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="submit" className="secondary-btn" disabled={saving}>{codeSent ? 'Verify email' : 'Send verification code'}</button>
+                  {codeSent && <button type="button" className="secondary-btn" onClick={() => setCodeSent(false)} disabled={saving}>Resend code</button>}
+                </div>
+              </form>
+            )}
             <div className="toggle-container" style={{ padding: '8px 0' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', flex: 1, paddingRight: '16px' }}>
                 <span style={{ fontWeight: 500, fontSize: '15px' }}>Daily Email Summary</span>
@@ -354,7 +384,7 @@ export default function Settings() {
               </div>
               <button 
                 onClick={handleToggleClick}
-                disabled={saving}
+                disabled={saving || (!user?.email_verified && !emailEnabled)}
                 className={`toggle-btn ${emailEnabled ? 'active' : ''}`}
                 style={{ flexShrink: 0 }}
               >
@@ -426,6 +456,7 @@ export default function Settings() {
               </div>
             )}
 
+            {error && <p role="alert" className="request-error">{error}</p>}
             {successMsg && (
               <div style={{
                 fontSize: '13px',
@@ -447,20 +478,7 @@ export default function Settings() {
 
       {/* Timezone Config Modal */}
       {showTimeModal && (
-        <div style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: 'rgba(0,0,0,0.65)',
-          backdropFilter: 'blur(10px)',
-          display: 'flex',
-          justifyContent: 'center',
-          alignItems: 'center',
-          zIndex: 1000,
-          padding: '20px'
-        }}>
+        <Dialog label="Daily email summary" onClose={() => { if (!saving) setShowTimeModal(false); }}>
           <div className="glass-card" style={{
             width: '100%',
             maxWidth: '400px',
@@ -528,6 +546,7 @@ export default function Settings() {
               </select>
             </div>
             
+            {error && <p role="alert" className="request-error">{error}</p>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '4px' }}>
               <button 
                 onClick={() => setShowTimeModal(false)}
@@ -552,11 +571,11 @@ export default function Settings() {
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Admin Dashboard — only visible to admin */}
-      {user?.email?.toLowerCase() === 'anilkumard707@gmail.com' && (
+      {user?.is_admin && (
         <div style={{
           marginTop: '32px',
           padding: '24px',

@@ -1,9 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Edit2, Trash2, Sparkles, CheckSquare } from 'lucide-react';
 import { TaskModal } from './TaskModal';
 import { AiAssistantModal } from './AiAssistantModal';
 import { apiFetch } from '../utils/api';
+import { sanitizeRichText } from '../utils/richText';
 
 export default function TaskDetail() {
   const { id } = useParams();
@@ -17,141 +18,89 @@ export default function TaskDetail() {
   const [subtasks, setSubtasks] = useState([]);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
 
-  const fetchTask = async () => {
-    try {
-      const res = await apiFetch(`/api/tasks/${id}`);
-      if (!res.ok) throw new Error('Not found');
-      const data = await res.json();
-      setTask(data);
-    } catch (err) {
-      console.error(err);
-      navigate('/');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const fetchSubtasks = async () => {
-    try {
-      const res = await apiFetch(`/api/tasks/${id}/subtasks`);
-      if (res.ok) {
-        const data = await res.json();
-        setSubtasks(data);
-      }
-    } catch (err) {
-      console.error('Failed to fetch subtasks', err);
-    }
-  };
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    fetchTask();
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    Promise.all([apiFetch('/api/tasks/' + id, options), apiFetch('/api/tasks/' + id + '/subtasks', options)])
+      .then(responses => Promise.all(responses.map(response => response.json())))
+      .then(([item, children]) => {
+        if (controller.signal.aborted) return;
+        setTask(item);
+        setSubtasks(children);
+      })
+      .catch(requestError => { if (!controller.signal.aborted) setError(requestError.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [id]);
 
-  useEffect(() => {
-    if (task?.id) {
-      fetchSubtasks();
-    }
-  }, [task?.id]);
+  const fetchSubtasks = useCallback(async () => {
+    const response = await apiFetch('/api/tasks/' + id + '/subtasks');
+    setSubtasks(await response.json());
+  }, [id]);
 
-  const handleSaveEdit = async (title, text, status) => {
-    try {
-      await apiFetch(`/api/tasks/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ title, text, status })
-      });
-      fetchTask();
-      setIsModalOpen(false);
-    } catch (err) {
-      console.error('Failed to update task', err);
-    }
-  };
+  async function updateTask(fields) {
+    const response = await apiFetch('/api/tasks/' + id, { method: 'PUT', body: JSON.stringify(fields) });
+    setTask(await response.json());
+  }
 
-  const handleUpdateTaskText = async (taskId, updatedFields) => {
-    try {
-      await apiFetch(`/api/tasks/${taskId}`, {
-        method: 'PUT',
-        body: JSON.stringify(updatedFields)
-      });
-      await fetchTask();
-      await fetchSubtasks();
-    } catch (err) {
-      console.error('Failed to update task via AI', err);
-    }
-  };
+  async function handleSaveEdit(title, text, status, date) {
+    await updateTask({ title, text, status, date });
+    setIsModalOpen(false);
+  }
 
-  const handleStatusChange = async (newStatus) => {
-    try {
-      await apiFetch(`/api/tasks/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ status: newStatus })
-      });
-      fetchTask();
-    } catch (err) {
-      console.error('Failed to change status', err);
-    }
-  };
+  async function handleUpdateTaskText(_taskId, fields) {
+    if (Object.keys(fields).length) await updateTask(fields);
+    else await fetchSubtasks();
+  }
 
-  const handleDelete = async () => {
-    if (!window.confirm('Are you sure you want to delete this task?')) return;
+  async function runAction(operation) {
+    setError('');
     try {
-      await apiFetch(`/api/tasks/${id}`, { method: 'DELETE' });
+      await operation();
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
+
+  const handleStatusChange = status => runAction(() => updateTask({ status }));
+  const handleDelete = () => {
+    if (!window.confirm('Delete this task?')) return;
+    return runAction(async () => {
+      await apiFetch('/api/tasks/' + id, { method: 'DELETE' });
       navigate('/');
-    } catch (err) {
-      console.error('Failed to delete', err);
-    }
+    });
   };
 
-  // Subtask Handlers
-  const handleToggleSubtask = async (subtaskId, completed) => {
-    setSubtasks(prev => prev.map(s => s.id === subtaskId ? { ...s, completed } : s));
-    try {
-      await apiFetch(`/api/subtasks/${subtaskId}`, {
-        method: 'PUT',
-        body: JSON.stringify({ completed })
-      });
-    } catch (err) {
-      console.error('Failed to toggle subtask', err);
-      fetchSubtasks();
-    }
-  };
+  const handleToggleSubtask = (subtaskId, completed) => runAction(async () => {
+    await apiFetch('/api/subtasks/' + subtaskId, { method: 'PUT', body: JSON.stringify({ completed }) });
+    await fetchSubtasks();
+  });
 
-  const handleAddSubtask = async (e) => {
-    e.preventDefault();
+  function handleAddSubtask(event) {
+    event.preventDefault();
     if (!newSubtaskTitle.trim()) return;
-    try {
-      const res = await apiFetch(`/api/tasks/${id}/subtasks`, {
-        method: 'POST',
-        body: JSON.stringify({ title: newSubtaskTitle })
-      });
-      if (res.ok) {
-        setNewSubtaskTitle('');
-        fetchSubtasks();
-      }
-    } catch (err) {
-      console.error('Failed to add subtask', err);
-    }
-  };
+    return runAction(async () => {
+      await apiFetch('/api/tasks/' + id + '/subtasks', { method: 'POST', body: JSON.stringify({ title: newSubtaskTitle }) });
+      setNewSubtaskTitle('');
+      await fetchSubtasks();
+    });
+  }
 
-  const handleCancelSubtask = async (subtaskId) => {
-    setSubtasks(prev => prev.filter(s => s.id !== subtaskId));
-    try {
-      await apiFetch(`/api/subtasks/${subtaskId}`, {
-        method: 'DELETE'
-      });
-    } catch (err) {
-      console.error('Failed to delete subtask', err);
-      fetchSubtasks();
-    }
-  };
-
+  const handleCancelSubtask = subtaskId => runAction(async () => {
+    await apiFetch('/api/subtasks/' + subtaskId, { method: 'DELETE' });
+    await fetchSubtasks();
+  });
   if (loading) return <div style={{ padding: '32px' }}>Loading...</div>;
-  if (!task) return <div style={{ padding: '32px' }}>Task not found</div>;
+  if (!task) return <p className="request-error" role="alert">{error || 'Task not found.'} <button onClick={() => navigate('/')}>Back to board</button></p>;
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {error && <p className="request-error" role="alert">{error}</p>}
       <div className="top-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <button className="icon-btn back-btn" onClick={() => navigate('/')}>
+          <button aria-label="Back to board" className="icon-btn back-btn" onClick={() => navigate('/')}>
             <ArrowLeft size={20} />
           </button>
           <h1 style={{ fontSize: '20px', fontWeight: 600 }}>Task Details</h1>
@@ -246,7 +195,7 @@ export default function TaskDetail() {
           {task.text ? (
             <div 
               className="rich-text-content" 
-              dangerouslySetInnerHTML={{ __html: task.text }}
+              dangerouslySetInnerHTML={{ __html: sanitizeRichText(task.text) }}
             />
           ) : (
             <div style={{ color: 'var(--text-muted)', fontSize: '14px', fontStyle: 'italic' }}>
@@ -361,7 +310,7 @@ export default function TaskDetail() {
                 <div 
                   className="rich-text-content" 
                   style={{ color: 'var(--text-main)', fontSize: '13px', lineHeight: 1.6 }}
-                  dangerouslySetInnerHTML={{ __html: task.ideas }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeRichText(task.ideas) }}
                 />
               </div>
             </div>
@@ -379,12 +328,11 @@ export default function TaskDetail() {
         />
       )}
 
-      <TaskModal 
-        isOpen={isModalOpen} 
+      {isModalOpen && <TaskModal
         onClose={() => setIsModalOpen(false)} 
         onSave={handleSaveEdit}
         initialTask={task}
-      />
+      />}
     </div>
   );
 }

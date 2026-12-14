@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import { useState } from 'react';
+import { Dialog } from './Dialog';
+import { sanitizeRichText } from '../utils/richText';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
 import { X } from 'lucide-react';
@@ -20,50 +22,46 @@ const formats = [
   'link', 'image'
 ];
 
-export function TaskModal({ isOpen, onClose, onSave, initialTask }) {
-  const [content, setContent] = useState('');
-  const [title, setTitle] = useState('');
-  const [status, setStatus] = useState('todo');
+export function TaskModal({ onClose, onSave, initialTask, initialDate }) {
+  const [content, setContent] = useState(() => sanitizeRichText(initialTask?.text));
+  const [title, setTitle] = useState(initialTask?.title || '');
+  const [status, setStatus] = useState(initialTask?.status || 'todo');
+  const [date, setDate] = useState(initialTask?.date || initialDate);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
-  useEffect(() => {
-    if (isOpen) {
-      setContent(initialTask ? initialTask.text : '');
-      setTitle(initialTask ? (initialTask.title || '') : '');
-      setStatus(initialTask ? (initialTask.status || 'todo') : 'todo');
+  const handleSave = async () => {
+    if (!title.trim() || !date) return setError('Enter a title and date.');
+    const html = sanitizeRichText(content);
+    if (new TextEncoder().encode(JSON.stringify({ title, text: html, date, status })).length > 3_900_000) {
+      return setError('Task details are too large. Try resizing embedded images.');
     }
-  }, [isOpen, initialTask]);
-
-  if (!isOpen) return null;
-
-  const handleSave = () => {
-    if (!title.trim()) {
-      alert('Title is required');
-      return;
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(title.trim(), html, status, date);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSaving(false);
     }
-
-    const MAX_SIZE = 5 * 1024 * 1024; // 5MB limit
-    if (content.length > MAX_SIZE) {
-      alert('The task details are too large (maximum size is 5MB). If you added large images, please compress or resize them and try again.');
-      return;
-    }
-
-    onSave(title, content, status);
   };
-
   return (
-    <div className="modal-overlay">
+    <Dialog label={initialTask ? "Edit task" : "New task"} onClose={() => { if (!saving) onClose(); }}>
       <div className="modal-content">
         <div className="modal-header">
           <h3>{initialTask ? 'Edit Task' : 'New Task'}</h3>
-          <button className="close-btn" onClick={onClose}>
+          <button className="close-btn" aria-label="Close task editor" disabled={saving} onClick={onClose}>
             <X size={20} />
           </button>
         </div>
         
         <div style={{ padding: '24px 24px 0', display: 'flex', flexDirection: 'column', gap: '16px' }}>
           <div>
-            <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Task Title</label>
+            <label htmlFor="task-title" className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Task Title</label>
             <input 
+              id="task-title"
+              maxLength={250}
               type="text" 
               placeholder="Task Title (Required)" 
               value={title} 
@@ -75,7 +73,7 @@ export function TaskModal({ isOpen, onClose, onSave, initialTask }) {
           
           <div>
             <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Status</label>
-            <select
+            <select id="task-status"
               value={status}
               onChange={(e) => setStatus(e.target.value)}
               className="form-input"
@@ -88,6 +86,7 @@ export function TaskModal({ isOpen, onClose, onSave, initialTask }) {
           </div>
         </div>
 
+        <label style={{ display: "block", padding: "16px 24px 0" }}>Date <input type="date" value={date} onChange={event => setDate(event.target.value)} /></label>
         <div className="quill-container">
           <ReactQuill 
             theme="snow" 
@@ -99,11 +98,12 @@ export function TaskModal({ isOpen, onClose, onSave, initialTask }) {
           />
         </div>
 
+        {error && <p className="request-error" role="alert">{error}</p>}
         <div className="modal-actions">
-          <button className="secondary-btn" onClick={onClose}>Cancel</button>
-          <button className="primary-btn" onClick={handleSave}>Save Task</button>
+          <button className="secondary-btn" onClick={onClose} disabled={saving}>Cancel</button>
+          <button className="primary-btn" onClick={handleSave} disabled={saving}>Save Task</button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

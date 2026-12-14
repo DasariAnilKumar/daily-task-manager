@@ -1,0 +1,21 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            daily-task-manager/api/package-lock.json
+            daily-task-manager/client/package-lock.json
+      - run: npm --prefix daily-task-manager/api ci
+      - run: npm --prefix daily-task-manager/client ci
+      - run: npm --prefix daily-task-manager/api test
+      - run: npm --prefix daily-task-manager/client run lint
+      - run: npm --prefix daily-task-manager/client run build

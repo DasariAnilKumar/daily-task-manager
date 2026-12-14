@@ -3,24 +3,28 @@ import { Link } from 'react-router-dom';
 import { CheckSquare, ArrowRight, Sparkles } from 'lucide-react';
 import { startFaviconAnimation } from '../utils/animatedFavicon';
 
+const words = ['tasks', 'goals', 'plans', 'focus'];
+
 export default function Landing() {
-  const words = ['tasks', 'goals', 'plans', 'focus'];
   const [wordIndex, setWordIndex] = useState(0);
   const [animationClass, setAnimationClass] = useState('word-slide-in');
 
   useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let timer;
     // Start canvas-based animated favicon (holographic theme)
     const stopAnimation = startFaviconAnimation('holographic');
 
     const interval = setInterval(() => {
       setAnimationClass('word-slide-out');
-      setTimeout(() => {
+      timer = setTimeout(() => {
         setWordIndex((prev) => (prev + 1) % words.length);
         setAnimationClass('word-slide-in');
       }, 400); // match animation duration
     }, 3000);
 
     return () => {
+      clearTimeout(timer);
       clearInterval(interval);
       stopAnimation();
     };

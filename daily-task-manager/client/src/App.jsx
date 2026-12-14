@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Link, useLocation, Navigate, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Settings as SettingsIcon, CheckSquare, LogOut, Shield, Bell, ListChecks } from 'lucide-react';
+import { LayoutDashboard, Settings as SettingsIcon, CheckSquare, LogOut, Bell, ListChecks } from 'lucide-react';
 import TaskBoard from './components/TaskBoard';
 import Settings from './components/Settings';
 import TaskDetail from './components/TaskDetail';
@@ -11,12 +11,12 @@ import LandingAlternate from './components/LandingAlternate';
 import NotFound from './components/NotFound';
 import Dashboard from './components/Dashboard';
 import Tracker from './components/Tracker';
-import { AuthProvider, useAuth } from './context/AuthContext';
-import { apiFetch } from './utils/api';
+import { AuthProvider } from './context/AuthContext';
+import { useAuth } from './context/auth';
 import { Analytics } from '@vercel/analytics/react';
 
 function ProtectedRoute({ children }) {
-  const { token, loading } = useAuth();
+  const { user, loading, sessionError } = useAuth();
 
   if (loading) {
     return (
@@ -34,7 +34,9 @@ function ProtectedRoute({ children }) {
     );
   }
 
-  if (!token) {
+  if (sessionError && !user) return <p role="alert">{sessionError}</p>;
+
+  if (!user) {
     return <Navigate to="/login" replace />;
   }
 
@@ -52,14 +54,13 @@ function Layout({ children }) {
   } else if (location.pathname.includes('/dashboard')) {
     activeTab = 'dashboard';
   }
-  const { user, token, logout, setUser } = useAuth();
+  const { user, logout, sessionError } = useAuth();
   const [showPrompt, setShowPrompt] = useState(false);
-  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     // Only prompt if logged in, notifications disabled, and not on /settings or /dashboard currently
     if (user && user.email_enabled === false && !location.pathname.includes('/settings') && !location.pathname.includes('/dashboard')) {
-      const lastDismissed = localStorage.getItem('last_notif_prompt_dismiss');
+      const lastDismissed = localStorage.getItem('last_notif_prompt_dismiss_' + user.id);
       const threeDaysInMs = 3 * 24 * 60 * 60 * 1000;
       
       const shouldPrompt = !lastDismissed || (Date.now() - parseInt(lastDismissed) > threeDaysInMs);
@@ -75,7 +76,7 @@ function Layout({ children }) {
   }, [user, location.pathname]);
 
   const handleDismiss = () => {
-    localStorage.setItem('last_notif_prompt_dismiss', Date.now().toString());
+    localStorage.setItem('last_notif_prompt_dismiss_' + user.id, Date.now().toString());
     setShowPrompt(false);
   };
 
@@ -85,7 +86,7 @@ function Layout({ children }) {
   };
 
   // Only show the dashboard sidebar on actual logged-in dashboard pages
-  const isDashboardPage = token && (
+  const isDashboardPage = user && (
     location.pathname === '/dashboard' || 
     location.pathname === '/settings' || 
     location.pathname === '/tracker' ||
@@ -177,7 +178,8 @@ function Layout({ children }) {
 
       {/* Main Content */}
       <div className="main-content">
-        {children}
+        {sessionError && user && <p role="alert">{sessionError}</p>}
+          {children}
       </div>
 
       {/* Email Notification Prompt Modal */}
@@ -247,7 +249,6 @@ function Layout({ children }) {
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '4px' }}>
               <button 
                 onClick={handleDismiss}
-                disabled={saving}
                 className="secondary-btn"
                 style={{ 
                   padding: '10px 18px', 
@@ -264,7 +265,6 @@ function Layout({ children }) {
               </button>
               <button 
                 onClick={handleEnable}
-                disabled={saving}
                 className="primary-btn"
                 style={{ 
                   padding: '10px 20px', 
@@ -280,7 +280,7 @@ function Layout({ children }) {
                 onMouseOver={(e) => e.target.style.backgroundColor = 'var(--primary-hover)'}
                 onMouseOut={(e) => e.target.style.backgroundColor = 'var(--primary-color)'}
               >
-                {saving ? 'Enabling...' : 'Yes, Enable'}
+                Yes, Enable
               </button>
             </div>
           </div>
@@ -296,14 +296,9 @@ function PageTracker() {
   useEffect(() => {
     const logVisit = async () => {
       try {
-        const token = localStorage.getItem('token');
-        const headers = { 'Content-Type': 'application/json' };
-        if (token) {
-          headers['Authorization'] = `Bearer ${token}`;
-        }
         await fetch('/api/analytics/log', {
           method: 'POST',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: location.pathname }),
         });
       } catch (err) {
@@ -317,9 +312,9 @@ function PageTracker() {
 }
 
 function HomeRoute() {
-  const { token } = useAuth();
+  const { user, loading, sessionError } = useAuth();
 
-  if (token) {
+  if (user || loading || sessionError) {
     return <ProtectedRoute><TaskBoard /></ProtectedRoute>;
   }
 

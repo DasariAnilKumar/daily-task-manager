@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   DndContext,
   closestCorners,
@@ -27,223 +27,134 @@ const COLUMNS = [
   { id: 'done', title: 'Done' }
 ];
 
+function dateKey(date) {
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part, index) => String(part).padStart(index ? 2 : 4, '0')).join('-');
+}
+
 function TaskBoard() {
-  const [currentDate, setCurrentDate] = useState(() => {
-    return new Date().toISOString().split('T')[0];
-  });
-  const [tasks, setTasks] = useState([]);
+  const [currentDate, setCurrentDate] = useState(() => dateKey(new Date()));
+  const [taskData, setTaskData] = useState({ date: '', tasks: [] });
   const [activeTask, setActiveTask] = useState(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [activeColumnTab, setActiveColumnTab] = useState('todo');
-  const [isAiModalOpen, setIsAiModalOpen] = useState(false);
   const [selectedAiTask, setSelectedAiTask] = useState(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [loadVersion, retryLoad] = useState(0);
+  const requestInProgress = useRef(false);
+  const tasks = taskData.date === currentDate ? taskData.tasks : [];
 
-  const handleOpenAiModal = (task) => {
-    setSelectedAiTask(task);
-    setIsAiModalOpen(true);
-  };
-
-  const handleUpdateTaskText = async (id, updatedFields) => {
-    setTasks(prev => prev.map(t => t.id === id ? { ...t, ...updatedFields } : t));
-    try {
-      await apiFetch(`/api/tasks/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(updatedFields)
-      });
-      if (selectedAiTask && selectedAiTask.id === id) {
-        setSelectedAiTask(prev => ({ ...prev, ...updatedFields }));
-      }
-    } catch (err) {
-      console.error('Failed to update task via AI', err);
-    }
-  };
+  useEffect(() => {
+    const controller = new AbortController();
+    apiFetch('/api/tasks?view=board&date=' + currentDate, { signal: controller.signal })
+      .then(response => response.json())
+      .then(items => {
+        if (!controller.signal.aborted) setTaskData({ date: currentDate, tasks: items });
+      })
+      .catch(loadError => { if (!controller.signal.aborted) setError(loadError.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [currentDate, loadVersion]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
-  const fetchTasks = async () => {
+  function patchTasks(update) {
+    setTaskData(previous => previous.date === currentDate ? { ...previous, tasks: update(previous.tasks) } : previous);
+  }
+
+  function selectDate(date) {
+    if (!date || date === currentDate) return;
+    setError('');
+    setLoading(true);
+    setSelectedAiTask(null);
+    setCurrentDate(date);
+  }
+
+  function handleDateChange(days) {
+    const date = new Date(currentDate + 'T12:00:00');
+    date.setDate(date.getDate() + days);
+    selectDate(dateKey(date));
+  }
+
+  async function handleOpenAiModal(task) {
     try {
-      const res = await apiFetch(`/api/tasks?date=${currentDate}`);
-      const data = await res.json();
-      setTasks(data);
-    } catch (err) {
-      console.error('Failed to fetch tasks', err);
+      const response = await apiFetch('/api/tasks/' + task.id);
+      setSelectedAiTask(await response.json());
+    } catch (requestError) {
+      setError(requestError.message);
     }
-  };
+  }
 
-  useEffect(() => {
-    fetchTasks();
-  }, [currentDate]);
+  async function handleUpdateTaskText(id, fields) {
+    const response = await apiFetch('/api/tasks/' + id, { method: 'PUT', body: JSON.stringify(fields) });
+    const updated = await response.json();
+    patchTasks(items => items.map(item => item.id === id ? updated : item));
+    setSelectedAiTask(updated);
+  }
 
-  const handleDateChange = (days) => {
-    const d = new Date(currentDate);
-    d.setDate(d.getDate() + days);
-    setCurrentDate(d.toISOString().split('T')[0]);
-  };
-
-  const getFormatDate = () => {
-    const options = { weekday: 'long', month: 'short', day: 'numeric' };
-    return new Date(currentDate).toLocaleDateString('en-US', options);
-  };
-
-  const handleSaveTask = async (title, text, status = 'todo') => {
-    // Create new
-    const colTasks = tasks.filter(t => t.status === status);
-    const newSortOrder = colTasks.length > 0 ? Math.max(...colTasks.map(t => t.sort_order)) + 1 : 0;
-
-    const newTask = {
-      id: Date.now().toString(),
-      title: title,
-      text: text,
-      status: status,
-      date: currentDate,
-      sort_order: newSortOrder
-    };
-
-    setTasks(prev => [...prev, newTask]);
-
-    try {
-      await apiFetch('/api/tasks', {
-        method: 'POST',
-        body: JSON.stringify(newTask)
-      });
-    } catch (err) {
-      console.error('Failed to add task', err);
-    }
-    
+  async function handleSaveTask(title, text, status, date) {
+    const response = await apiFetch('/api/tasks', { method: 'POST', body: JSON.stringify({ title, text, status, date }) });
+    const created = await response.json();
+    if (date === currentDate) patchTasks(items => [...items, created]);
+    else selectDate(date);
     setIsModalOpen(false);
-  };
+  }
 
-  const openAddModal = () => {
-    setIsModalOpen(true);
-  };
-
-  const handleDeleteTask = async (id) => {
-    setTasks(prev => prev.filter(t => t.id !== id));
+  async function handleDeleteTask(id) {
     try {
-      await apiFetch(`/api/tasks/${id}`, { method: 'DELETE' });
-    } catch (err) {
-      console.error('Failed to delete task', err);
+      await apiFetch('/api/tasks/' + id, { method: 'DELETE' });
+      patchTasks(items => items.filter(task => task.id !== id));
+    } catch (requestError) {
+      setError(requestError.message);
     }
-  };
+  }
 
-  const handleDragStart = (event) => {
-    const { active } = event;
-    const task = tasks.find(t => t.id === active.id);
-    setActiveTask(task);
-  };
+  const columnItems = status => tasks.filter(task => task.status === status).sort((a, b) => a.sort_order - b.sort_order);
 
-  const handleDragEnd = async (event) => {
+  async function handleDragEnd({ active, over }) {
     setActiveTask(null);
-    const { active, over } = event;
-    if (!over) return;
+    if (!over || active.id === over.id || requestInProgress.current) return;
+    const dragged = tasks.find(task => task.id === active.id);
+    const target = tasks.find(task => task.id === over.id);
+    const status = target ? target.status : over.id;
+    if (!dragged || !COLUMNS.some(column => column.id === status)) return;
 
-    const activeId = active.id;
-    const overId = over.id;
-
-    // Is it dropping over a column?
-    const isOverColumn = COLUMNS.some(c => c.id === overId);
-    
-    // Find task being dragged
-    const activeTask = tasks.find(t => t.id === activeId);
-    if (!activeTask) return;
-
-    let newTasks = [...tasks];
-    let updates = [];
-
-    // Dropping in the same column but reordering
-    if (!isOverColumn && activeId !== overId) {
-      const activeTaskIdx = newTasks.findIndex(t => t.id === activeId);
-      const overTaskIdx = newTasks.findIndex(t => t.id === overId);
-      const overTask = newTasks[overTaskIdx];
-
-      if (activeTask.status === overTask.status) {
-        // Reorder within same column
-        const columnTasks = newTasks.filter(t => t.status === activeTask.status);
-        const activeIdxInCol = columnTasks.findIndex(t => t.id === activeId);
-        const overIdxInCol = columnTasks.findIndex(t => t.id === overId);
-        
-        const newColumnTasks = arrayMove(columnTasks, activeIdxInCol, overIdxInCol);
-        
-        // Update sort_orders and build update payload
-        newColumnTasks.forEach((t, idx) => {
-          const taskInState = newTasks.find(nt => nt.id === t.id);
-          taskInState.sort_order = idx;
-          updates.push({ id: t.id, status: t.status, sort_order: idx });
-        });
-      } else {
-        // Moved to a different column by hovering over a task
-        activeTask.status = overTask.status;
-        
-        const targetColTasks = newTasks.filter(t => t.status === overTask.status && t.id !== activeId);
-        const overIdxInCol = targetColTasks.findIndex(t => t.id === overId);
-        
-        targetColTasks.splice(overIdxInCol, 0, activeTask);
-        
-        targetColTasks.forEach((t, idx) => {
-          t.sort_order = idx;
-          updates.push({ id: t.id, status: t.status, sort_order: idx });
-        });
-      }
-    } 
-    // Dropping onto an empty column
-    else if (isOverColumn && activeTask.status !== overId) {
-      activeTask.status = overId;
-      const targetColTasks = newTasks.filter(t => t.status === overId && t.id !== activeId);
-      
-      targetColTasks.push(activeTask);
-      targetColTasks.forEach((t, idx) => {
-        t.sort_order = idx;
-        updates.push({ id: t.id, status: t.status, sort_order: idx });
-      });
+    let ordered = columnItems(status);
+    if (dragged.status === status) {
+      if (!target) return;
+      ordered = arrayMove(ordered, ordered.findIndex(task => task.id === dragged.id), ordered.findIndex(task => task.id === target.id));
+    } else {
+      const index = target ? ordered.findIndex(task => task.id === target.id) : ordered.length;
+      ordered.splice(index, 0, dragged);
     }
-
-    if (updates.length > 0) {
-      setTasks(newTasks);
-      try {
-        await apiFetch('/api/tasks/batch', {
-          method: 'POST',
-          body: JSON.stringify({ updates })
-        });
-      } catch (err) {
-        console.error('Failed to update task order', err);
-      }
+    const updates = ordered.map((task, sort_order) => ({ id: task.id, status, sort_order }));
+    const changes = new Map(updates.map(update => [update.id, update]));
+    requestInProgress.current = true;
+    setError('');
+    try {
+      await apiFetch('/api/tasks/batch', { method: 'POST', body: JSON.stringify({ updates }) });
+      patchTasks(items => items.map(task => changes.has(task.id) ? { ...task, ...changes.get(task.id) } : task));
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      requestInProgress.current = false;
     }
-  };
-
+  }
   return (
     <>
       <div className="top-header">
         <h1 style={{ fontSize: '20px', fontWeight: 600 }}>Daily Dashboard</h1>
         <div className="date-navigation">
-          <button className="date-btn" onClick={() => handleDateChange(-1)}>
-            <ChevronLeft size={20} />
-          </button>
-          <div 
-            style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', position: 'relative' }}
-            onClick={(e) => {
-              const input = e.currentTarget.querySelector('input[type="date"]');
-              if (input && input.showPicker) {
-                input.showPicker();
-              }
-            }}
-          >
-            <span className="current-date" style={{ padding: '0 8px' }}>{getFormatDate()}</span>
-            <input 
-              type="date" 
-              value={currentDate}
-              onChange={(e) => setCurrentDate(e.target.value)}
-              style={{ position: 'absolute', opacity: 0, pointerEvents: 'none', width: '0', height: '0' }}
-            />
-          </div>
-          <button className="date-btn" onClick={() => handleDateChange(1)}>
-            <ChevronRight size={20} />
-          </button>
+          <button aria-label="Previous day" className="date-btn" onClick={() => handleDateChange(-1)}><ChevronLeft size={20} /></button>
+          <input aria-label="Board date" className="form-input" type="date" value={currentDate} onChange={event => selectDate(event.target.value)} />
+          <button aria-label="Next day" className="date-btn" onClick={() => handleDateChange(1)}><ChevronRight size={20} /></button>
         </div>
       </div>
-
+      {loading && <p role="status">Loading tasks…</p>}
+      {error && <div className="request-error" role="alert">{error} <button onClick={() => { setError(''); setLoading(true); retryLoad(version => version + 1); }}>Reload tasks</button></div>}
       {/* Mobile Column switcher tabs */}
       <div className="mobile-column-tabs">
         {COLUMNS.map(col => {
@@ -265,27 +176,13 @@ function TaskBoard() {
       <DndContext 
         sensors={sensors}
         collisionDetection={closestCorners}
-        onDragStart={handleDragStart}
+        onDragStart={({ active }) => setActiveTask(tasks.find(task => task.id === active.id))}
+        onDragCancel={() => setActiveTask(null)}
         onDragEnd={handleDragEnd}
       >
         <div className="board-container">
           {COLUMNS.map(col => {
-            const getPriorityWeight = (p) => {
-              if (!p) return 0;
-              const lower = p.toLowerCase();
-              if (lower === 'high') return 3;
-              if (lower === 'medium') return 2;
-              if (lower === 'low') return 1;
-              return 0;
-            };
-
-            const columnTasks = tasks
-              .filter(t => t.status === col.id)
-              .sort((a, b) => {
-                const pDiff = getPriorityWeight(b.priority) - getPriorityWeight(a.priority);
-                if (pDiff !== 0) return pDiff;
-                return a.sort_order - b.sort_order;
-              });
+            const columnTasks = columnItems(col.id);
 
             return (
               <div key={col.id} className={`column ${activeColumnTab === col.id ? 'mobile-active' : ''}`}>
@@ -319,7 +216,7 @@ function TaskBoard() {
                 </SortableContext>
 
                 {col.id === 'todo' && (
-                  <button className="add-task-btn" onClick={openAddModal}>
+                  <button className="add-task-btn" aria-label="Add task" onClick={() => setIsModalOpen(true)} disabled={loading}>
                     <Plus size={16} /> Add Task
                   </button>
                 )}
@@ -341,15 +238,14 @@ function TaskBoard() {
       </DndContext>
 
       {/* Floating Action Button for Mobile */}
-      <button className="mobile-fab" onClick={openAddModal}>
+      <button className="mobile-fab" aria-label="Add task" onClick={() => setIsModalOpen(true)} disabled={loading}>
         <Plus size={24} />
       </button>
 
-      {isAiModalOpen && (
+      {selectedAiTask && (
         <AiAssistantModal
-          isOpen={isAiModalOpen}
+          isOpen
           onClose={() => {
-            setIsAiModalOpen(false);
             setSelectedAiTask(null);
           }}
           task={selectedAiTask}
@@ -357,11 +253,10 @@ function TaskBoard() {
         />
       )}
 
-      <TaskModal 
-        isOpen={isModalOpen} 
+      {isModalOpen && <TaskModal initialDate={currentDate}
         onClose={() => setIsModalOpen(false)} 
         onSave={handleSaveTask}
-      />
+      />}
     </>
   );
 }

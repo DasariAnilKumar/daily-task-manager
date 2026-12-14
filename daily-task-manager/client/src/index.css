@@ -1506,3 +1506,18 @@ iframe[src*="recaptcha"] {
     opacity: 1;
   }
 }
+
+.app-dialog.modal-overlay {
+  margin: 0;
+  border: 0;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  box-sizing: border-box;
+  color: inherit;
+}
+
+.app-dialog:not([open]) { display: none; }
+
+.request-error { color: var(--danger, #f87171); padding: 12px 20px; }

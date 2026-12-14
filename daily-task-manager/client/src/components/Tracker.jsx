@@ -1,29 +1,25 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { apiFetch } from '../utils/api';
-import { useAuth } from '../context/AuthContext';
+import { Dialog } from './Dialog';
 import {
   Plus, ClipboardList, Circle, Clock, CheckCircle2, XCircle,
   Search, MoreHorizontal, Edit, Trash2, ChevronLeft, ChevronRight,
   ChevronDown, ArrowUp, ArrowDown, Target, Link2, ExternalLink, FileText,
-  X, Copy, Check, Globe, Calendar, Filter
+  X, Copy, Check, Globe, Calendar
 } from 'lucide-react';
 
-const safeParseLinks = (linksData) => {
+function safeParseLinks(linksData) {
   if (!linksData) return [];
-  if (Array.isArray(linksData)) return linksData;
-  if (typeof linksData === 'string') {
-    try {
-      const parsed = JSON.parse(linksData);
-      if (Array.isArray(parsed)) return parsed;
-    } catch (e) {
-      if (linksData.startsWith('http://') || linksData.startsWith('https://')) {
-        return [{ id: '1', label: 'Reference Link', url: linksData }];
-      }
-    }
+  let links;
+  try {
+    links = Array.isArray(linksData) ? linksData : JSON.parse(linksData);
+  } catch {
+    links = [{ id: '1', label: 'Reference Link', url: linksData }];
   }
-  return [];
-};
-
+  return Array.isArray(links) ? links.filter(link => {
+    try { return ['http:', 'https:'].includes(new URL(link?.url).protocol); } catch { return false; }
+  }) : [];
+}
 const renderDescriptionWithLinks = (text) => {
   if (!text) return null;
   const urlRegex = /(https?:\/\/[^\s]+)/g;
@@ -56,9 +52,12 @@ const renderDescriptionWithLinks = (text) => {
   });
 };
 
+const priorityWeight = { High: 3, Medium: 2, Low: 1 };
+
 const Tracker = () => {
-  const { user } = useAuth();
   const [items, setItems] = useState([]);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Filters and Pagination
@@ -70,7 +69,7 @@ const Tracker = () => {
   const statusDropdownRef = useRef(null);
   const priorityDropdownRef = useRef(null);
 
-  const [page, setPage] = useState(1);
+  const [requestedPage, setPage] = useState(1);
   const itemsPerPage = 7;
 
   // Sorting
@@ -127,7 +126,7 @@ const Tracker = () => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         if (isDrawerOpen) setIsDrawerOpen(false);
-        if (isModalOpen) setIsModalOpen(false);
+        if (isModalOpen) return;
         setActiveMenuId(null);
         setIsStatusDropdownOpen(false);
         setIsPriorityDropdownOpen(false);
@@ -137,33 +136,25 @@ const Tracker = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isDrawerOpen, isModalOpen]);
 
-  const fetchItems = async () => {
+  const fetchItems = useCallback(async signal => {
     try {
-      setLoading(true);
-      const res = await apiFetch('/api/tracker');
-      const data = await res.json();
-      if (data.items) {
-        setItems(data.items);
-        if (selectedItem) {
-          const fresh = data.items.find(i => i.id === selectedItem.id);
-          if (fresh) {
-            setSelectedItem(fresh);
-            setDrawerDesc(fresh.description || '');
-            setDrawerTitle(fresh.title || '');
-          }
-        }
-      }
-    } catch (err) {
-      console.error('Error fetching tracker items:', err);
+      const response = await apiFetch('/api/tracker', { signal });
+      const { items: fresh } = await response.json();
+      if (signal?.aborted) return;
+      setItems(fresh);
+      setSelectedItem(current => current ? fresh.find(item => item.id === current.id) || null : null);
+    } catch (requestError) {
+      if (!signal?.aborted) setError(requestError.message);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchItems();
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => fetchItems(controller.signal), 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [fetchItems]);
   // Stats
   const stats = useMemo(() => {
     return {
@@ -176,7 +167,7 @@ const Tracker = () => {
   }, [items]);
 
   // Priority mapping for default sort
-  const priorityWeight = { 'High': 3, 'Medium': 2, 'Low': 1 };
+
 
   // Filter and Sort Items
   const filteredAndSortedItems = useMemo(() => {
@@ -236,14 +227,12 @@ const Tracker = () => {
 
   // Pagination
   const totalPages = Math.ceil(filteredAndSortedItems.length / itemsPerPage);
+  const page = Math.min(requestedPage, Math.max(totalPages, 1));
   const paginatedItems = filteredAndSortedItems.slice(
     (page - 1) * itemsPerPage,
     page * itemsPerPage
   );
 
-  useEffect(() => {
-    if (page > totalPages && totalPages > 0) setPage(totalPages);
-  }, [totalPages, page]);
 
   // Handlers
   const handleSort = (key) => {
@@ -254,6 +243,7 @@ const Tracker = () => {
   };
 
   const openAddModal = () => {
+    setError('');
     setModalMode('add');
     setFormData({
       title: '',
@@ -268,6 +258,7 @@ const Tracker = () => {
   };
 
   const openEditModal = (item) => {
+    setError('');
     setModalMode('edit');
     setCurrentItem(item);
     setFormData({
@@ -303,14 +294,17 @@ const Tracker = () => {
 
   const handleModalSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
+    setError('');
+    setSaving(true);
     try {
       let linksPayload = undefined;
       if (modalMode === 'add' && formData.initialLink?.trim()) {
         linksPayload = [
           {
-            id: Date.now().toString(),
+            id: crypto.randomUUID(),
             label: formData.initialLinkLabel?.trim() || 'Reference',
-            url: formData.initialLink.trim()
+            url: /^https?:\/\//i.test(formData.initialLink.trim()) ? formData.initialLink.trim() : "https://" + formData.initialLink.trim()
           }
         ];
       }
@@ -344,7 +338,9 @@ const Tracker = () => {
       setIsModalOpen(false);
       fetchItems();
     } catch (err) {
-      console.error('Error saving item:', err);
+      setError(err.message);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -357,7 +353,7 @@ const Tracker = () => {
         }
         fetchItems();
       } catch (err) {
-        console.error('Error deleting item:', err);
+        setError(err.message);
       }
     }
     setActiveMenuId(null);
@@ -372,7 +368,7 @@ const Tracker = () => {
       });
       fetchItems();
     } catch (err) {
-      console.error('Error updating item:', err);
+      setError(err.message);
     }
     setActiveMenuId(null);
   };
@@ -388,7 +384,7 @@ const Tracker = () => {
       setIsEditingDesc(false);
       fetchItems();
     } catch (err) {
-      console.error('Error updating description:', err);
+      setError(err.message);
     }
   };
 
@@ -403,7 +399,7 @@ const Tracker = () => {
       setIsEditingTitle(false);
       fetchItems();
     } catch (err) {
-      console.error('Error updating title:', err);
+      setError(err.message);
     }
   };
 
@@ -420,7 +416,7 @@ const Tracker = () => {
     const updatedLinks = [
       ...currentLinks,
       {
-        id: Date.now().toString(),
+        id: crypto.randomUUID(),
         label: newLinkLabel.trim() || 'Link',
         url: url
       }
@@ -429,14 +425,14 @@ const Tracker = () => {
     try {
       await apiFetch(`/api/tracker/${selectedItem.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ links: updatedLinks })
+        body: JSON.stringify({ links: updatedLinks }),
+        headers: { 'If-Match': selectedItem.updated_at }
       });
       setNewLinkLabel('');
       setNewLinkUrl('');
       fetchItems();
     } catch (err) {
-      console.error('Error adding link:', err);
+      setError(err.message);
     }
   };
 
@@ -448,12 +444,12 @@ const Tracker = () => {
     try {
       await apiFetch(`/api/tracker/${selectedItem.id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ links: updatedLinks })
+        body: JSON.stringify({ links: updatedLinks }),
+        headers: { 'If-Match': selectedItem.updated_at }
       });
       fetchItems();
     } catch (err) {
-      console.error('Error removing link:', err);
+      setError(err.message);
     }
   };
 
@@ -673,10 +669,10 @@ const Tracker = () => {
     },
     typeIconWrapper: (type) => {
       let bg = '#3b82f633';
-      let icon = '📋';
-      if (type === 'Bug') { bg = '#ef444433'; icon = '🐛'; }
-      if (type === 'Task') { bg = '#f9731633'; icon = '📌'; }
-      if (type === 'Improvement') { bg = '#a855f733'; icon = '✨'; }
+
+      if (type === 'Bug') { bg = '#ef444433'; }
+      if (type === 'Task') { bg = '#f9731633'; }
+      if (type === 'Improvement') { bg = '#a855f733'; }
       return {
         width: '40px',
         height: '40px',
@@ -1787,8 +1783,9 @@ const Tracker = () => {
       )}
 
       {/* Add / Edit Modal */}
+      {error && !isModalOpen && <p className="request-error" role="alert">{error} <button onClick={() => { setError(''); fetchItems(); }}>Reload</button></p>}
       {isModalOpen && (
-        <div style={s.modalOverlay}>
+        <Dialog label={modalMode === 'add' ? 'Add tracker item' : 'Edit tracker item'} onClose={() => { if (!saving) setIsModalOpen(false); }}>
           <div style={s.modalContent}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
               <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 600 }}>{modalMode === 'add' ? 'Add New Item' : 'Edit Item'}</h2>
@@ -1797,6 +1794,7 @@ const Tracker = () => {
               </button>
             </div>
 
+            {error && <p className="request-error" role="alert">{error}</p>}
             <form onSubmit={handleModalSubmit}>
               <div style={s.formGroup}>
                 <label style={s.label}>Title *</label>
@@ -1887,11 +1885,11 @@ const Tracker = () => {
 
               <div style={s.modalActions}>
                 <button type="button" style={s.btnCancel} onClick={() => setIsModalOpen(false)}>Cancel</button>
-                <button type="submit" style={s.btnSave}>{modalMode === 'add' ? 'Create Item' : 'Save Changes'}</button>
+                <button type="submit" disabled={saving} style={s.btnSave}>{modalMode === 'add' ? 'Create Item' : 'Save Changes'}</button>
               </div>
             </form>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

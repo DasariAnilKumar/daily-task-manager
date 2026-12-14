@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { X, Sparkles, Copy, Check, Loader2 } from 'lucide-react';
 import { apiFetch } from '../utils/api';
+import { Dialog } from './Dialog';
+import { richTextToPlainText, sanitizeRichText } from '../utils/richText';
 
 export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
   const [useCustomText, setUseCustomText] = useState(false);
@@ -13,14 +15,6 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
   const [applying, setApplying] = useState(false);
 
   if (!isOpen) return null;
-
-  // Clean description HTML to plain text for the AI context if needed
-  const getCleanDescription = (html) => {
-    if (!html) return '';
-    const temp = document.createElement('div');
-    temp.innerHTML = html;
-    return temp.textContent || temp.innerText || '';
-  };
 
   const handleAction = async (actionType) => {
     setLoading(true);
@@ -40,7 +34,7 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
       payload.text = customText;
     } else {
       payload.taskTitle = task?.title || 'Untitled';
-      payload.taskDescription = getCleanDescription(task?.text);
+      payload.taskDescription = richTextToPlainText(task?.text);
     }
 
     try {
@@ -48,11 +42,6 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-
-      if (!response.ok) {
-        const errData = await response.json();
-        throw new Error(errData.error || `Error status ${response.status}`);
-      }
 
       const data = await response.json();
       setResult(data);
@@ -73,7 +62,7 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
     } else if (result.subtasks) {
       textToCopy = result.subtasks.map(item => `- [ ] ${item}`).join('\n');
     } else if (result.rewrittenText) {
-      textToCopy = getCleanDescription(result.rewrittenText);
+      textToCopy = richTextToPlainText(result.rewrittenText);
     } else if (result.ideas) {
       textToCopy = result.ideas.map((item, i) => `${i + 1}. ${item}`).join('\n');
     } else if (result.size) {
@@ -105,7 +94,7 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
       const originalText = task.text || '';
       const updatedText = originalText ? `${originalText}<br/>${summaryHtml}` : summaryHtml;
       
-      await onUpdateTask(task.id, { text: updatedText });
+      await onUpdateTask(task.id, { text: sanitizeRichText(updatedText) });
       setApplying(false);
       onClose();
     } catch (err) {
@@ -119,12 +108,9 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
     if (!result?.subtasks || !task?.id) return;
     setApplying(true);
     try {
-      for (const sub of result.subtasks) {
-        await apiFetch(`/api/tasks/${task.id}/subtasks`, {
-          method: 'POST',
-          body: JSON.stringify({ title: sub })
-        });
-      }
+      await apiFetch('/api/tasks/' + task.id + '/subtasks/batch', {
+        method: 'POST', body: JSON.stringify({ titles: result.subtasks }),
+      });
       setApplying(false);
       if (onUpdateTask) {
         // Trigger a database state refresh in task board / details page
@@ -147,7 +133,7 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
         ? result.rewrittenText 
         : `<p>${result.rewrittenText}</p>`;
       
-      await onUpdateTask(task.id, { text: formattedRewrite });
+      await onUpdateTask(task.id, { text: sanitizeRichText(formattedRewrite) });
       setApplying(false);
       onClose();
     } catch (err) {
@@ -272,7 +258,7 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
               <div 
                 className="rich-text-content" 
                 style={{ padding: '12px', borderRadius: '6px', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-dark)' }}
-                dangerouslySetInnerHTML={{ __html: result.rewrittenText }}
+                dangerouslySetInnerHTML={{ __html: sanitizeRichText(result.rewrittenText) }}
               />
               {onUpdateTask && !useCustomText && (
                 <button 
@@ -382,14 +368,15 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
   };
 
   return (
-    <div className="modal-overlay" style={{ zIndex: 10000 }}>
+    <Dialog label="AI assistant" onClose={onClose}>
       <div className="modal-content" style={{ maxWidth: '600px', maxHeight: '90vh', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         <div className="modal-header" style={{ borderBottom: '1px solid var(--border-color)', flexShrink: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <Sparkles size={20} color="var(--primary-color)" />
             <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 600 }}>AI Assistant</h3>
           </div>
-          <button className="close-btn" onClick={onClose}>
+        <p style={{ color: "var(--text-muted)", padding: "0 24px", fontSize: 13 }}>AI actions send the selected text to Groq.</p>
+          <button className="close-btn" aria-label="Close AI assistant" onClick={onClose}>
             <X size={20} />
           </button>
         </div>
@@ -434,12 +421,13 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
               <h4 style={{ margin: '0 0 6px 0', fontSize: '15px', fontWeight: 600 }}>{task?.title || 'Untitled'}</h4>
               <div 
                 style={{ fontSize: '13px', color: 'var(--text-muted)', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden', lineHeight: '1.4' }}
-                dangerouslySetInnerHTML={{ __html: task?.text || '<i>No description provided</i>' }}
+                dangerouslySetInnerHTML={{ __html: sanitizeRichText(task?.text || '<i>No description provided</i>') }}
               />
             </div>
           ) : (
             <div style={{ flexShrink: 0 }}>
               <label className="form-label" style={{ display: 'block', marginBottom: '6px' }}>Custom Text Input</label>
+
               <textarea 
                 className="form-input" 
                 placeholder="Paste paragraph or notes to analyze here..."
@@ -523,6 +511,6 @@ export function AiAssistantModal({ isOpen, onClose, task, onUpdateTask }) {
           <button className="secondary-btn" onClick={onClose}>Close</button>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
