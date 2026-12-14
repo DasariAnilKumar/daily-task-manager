@@ -3,19 +3,18 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } = require('node:crypto');
 const { OAuth2Client } = require('google-auth-library');
-const { query, ready } = require('./db');
+const { query } = require('./db');
 const { configuredMailer } = require('./mailer');
 
 const app = express();
 app.disable('x-powered-by');
 if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
 app.use(express.json({ limit: '4mb' }));
-app.use('/api', async (req, res, next) => {
+app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
   if (req.get('sec-fetch-site') === 'cross-site' && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     return res.status(403).json({ error: 'Cross-site request denied' });
   }
-  await ready();
   next();
 });
 
@@ -734,6 +733,9 @@ app.get('/api/cron/email', async (req, res) => {
 });
 function nextError(res, err) {
   console.error('API request failed:', err);
+  if (err.code === 'DATABASE_NOT_READY') {
+    return res.status(503).set('Retry-After', '5').json({ error: 'The database is temporarily unavailable. Please try again shortly.' });
+  }
   res.status(500).json({ error: 'The server could not complete the request.' });
 }
 
