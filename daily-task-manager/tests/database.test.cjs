@@ -40,5 +40,8 @@ test('PostgreSQL startup retries a failed connection without rerunning DDL on an
   const results = await Promise.all([query('SELECT 1'), query('SELECT 1')]);
   assert.ok(results.every(result => result.rows[0].ok === 1));
   assert.equal(schemaChecks, 2, 'Concurrent requests should share the failed startup retry');
+  const readiness = app.router.stack.find(layer => layer.route?.path === '/api/health/ready');
+  await readiness.route.stack[0].handle({}, { json: value => { response = value; } });
+  assert.deepEqual(response, { ready: true });
   assert.equal(migration.mock.callCount(), 0);
 });

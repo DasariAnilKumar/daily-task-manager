@@ -232,6 +232,11 @@ app.post('/api/auth/logout', async (req, res) => {
   res.clearCookie(cookieName, cookieOptions).status(204).end();
 });
 
+app.get('/api/health/ready', async (req, res) => {
+  await query('SELECT 1');
+  res.json({ ready: true });
+});
+
 app.get('/api/auth/config', (req, res) => {
   res.json({ googleClientId: process.env.GOOGLE_CLIENT_ID || null, recaptchaSiteKey: process.env.RECAPTCHA_SITE_KEY || '6LeRSiQtAAAAAK2yXmXU28Xr8qSEH8_qmMUBz5ig' });
 });
