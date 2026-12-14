@@ -255,16 +255,25 @@ app.post('/api/auth/google', authRateLimit, async (req, res) => {
   }
   if (!payload?.email_verified || !payload.email || !payload.sub) return res.status(401).json({ error: 'Google email is not verified.' });
   const email = payload.email.toLowerCase();
-  const isAdmin = email === adminEmail && (email.endsWith('@gmail.com') || Boolean(payload.hd));
+  const isGmail = email.endsWith('@gmail.com');
+  const isGoogleManagedEmail = isGmail || Boolean(payload.hd);
+  const isAdmin = email === adminEmail && isGoogleManagedEmail;
   if (email === adminEmail && !isAdmin) return res.status(403).json({ error: 'Admin sign-in requires a Google-managed email address.' });
   await query('INSERT INTO users (id, email, password) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING', [randomUUID(), email, 'google_oauth_placeholder']);
-  const { rows } = await query('SELECT * FROM users WHERE email = $1', [email]);
+  const { rows } = await query('SELECT u.*, g.subject AS google_subject FROM users u LEFT JOIN google_identities g ON u.id = g.user_id WHERE u.email = $1', [email]);
   const user = rows[0];
-  if (user.password !== 'google_oauth_placeholder' && !isAdmin) return res.status(409).json({ error: 'This address already has a password account. Sign in with your password.' });
+  if (user.google_subject && user.google_subject !== payload.sub) {
+    return res.status(409).json({ error: 'This account is linked to a different Google identity.' });
+  }
+  // Accounts created before the sign-in upgrade used timestamp IDs and could already sign in with Google.
+  const legacyGmailAccount = isGmail && /^\d{13}$/.test(user.id);
+  if (user.password !== 'google_oauth_placeholder' && !user.google_subject && !isAdmin && !legacyGmailAccount) {
+    return res.status(409).json({ error: 'This address already has a password account. Sign in with your password.' });
+  }
   await query('INSERT INTO google_identities (user_id, subject) VALUES ($1, $2) ON CONFLICT DO NOTHING', [user.id, payload.sub]);
   const { rows: identities } = await query('SELECT subject FROM google_identities WHERE user_id = $1', [user.id]);
   if (identities[0]?.subject !== payload.sub) return res.status(409).json({ error: 'This account is linked to a different Google identity.' });
-  if (email.endsWith('@gmail.com') || payload.hd) await query('INSERT INTO verified_emails (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [user.id]);
+  if (isGoogleManagedEmail) await query('INSERT INTO verified_emails (user_id) VALUES ($1) ON CONFLICT DO NOTHING', [user.id]);
   await signIn(req, res, user, isAdmin);
 });
 
